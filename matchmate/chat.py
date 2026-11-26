@@ -1,8 +1,10 @@
 """Chat-facing parsing and factual runtime hints, independent of AstrBot."""
 
 import re
+from dataclasses import dataclass
 
 from . import __version__ as VERSION
+from .models import Fixture
 
 TOOL_NAMES = (
     "football_find_matches",
@@ -10,6 +12,17 @@ TOOL_NAMES = (
     "football_stop_watching",
     "football_watch_status",
 )
+
+
+@dataclass
+class CandidateSelection:
+    created_at: float
+    fixtures: list[Fixture]
+    watch_requested: bool
+
+    @property
+    def references(self) -> set[str]:
+        return {f"{item.source}:{item.id}" for item in self.fixtures}
 
 
 def query_parts(text: str) -> tuple[str, str, str]:
@@ -26,13 +39,19 @@ def query_parts(text: str) -> tuple[str, str, str]:
     return " ".join(query), day, source
 
 
+def declines_watch(text: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:不|别|勿|无需).{0,5}(?:陪|一起|关注|订阅|提醒|跟踪|看|开启|开始)|"
+            r"取消|停止|退订|\b(?:stop|unfollow|unsubscribe|don't|do not)\b",
+            text,
+            re.I,
+        )
+    )
+
+
 def watch_intent(text: str) -> bool:
-    if re.search(
-        r"(?:不|别|勿|无需).{0,5}(?:陪|一起|关注|订阅|提醒|跟踪|看|开启|开始)|"
-        r"取消|停止|退订|\b(?:stop|unfollow|unsubscribe|don't|do not)\b",
-        text,
-        re.I,
-    ):
+    if declines_watch(text):
         return False
     return bool(
         re.search(
@@ -41,6 +60,13 @@ def watch_intent(text: str) -> bool:
             re.I,
         )
     )
+
+
+def selection_query(text: str) -> str:
+    text = re.sub(r"[。！!，,？?\s]+$", "", text.strip())
+    text = re.sub(r"^(?:那就|就|选择|选|是|我要看|我要)", "", text)
+    text = re.sub(r"(?:的)?(?:那一场|这一场|那场比赛|这场比赛|那场|这场|比赛)?[吧啊]?$", "", text)
+    return text.strip()
 
 
 def confirms_selection(text: str) -> bool:

@@ -14,13 +14,17 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 
+from .matchmate.aliases import matches_query
 from .matchmate.chat import (
     TOOL_NAMES,
     VERSION,
+    CandidateSelection,
     confirms_selection,
+    declines_watch,
     query_parts,
     relevant_message,
     runtime_hint,
+    selection_query,
     watch_intent,
 )
 from .matchmate.engine import WatchEngine
@@ -65,7 +69,7 @@ class MatchMatePlugin(Star):
         self.engine: WatchEngine | None = None
         self.worker: asyncio.Task | None = None
         self._history: dict[tuple[str, str], tuple[str, str]] = {}
-        self._candidates: dict[tuple[str, str], tuple[float, set[str]]] = {}
+        self._candidates: dict[tuple[str, str], CandidateSelection] = {}
         self._visible_tools: dict[str, list[str]] = {}
 
     async def initialize(self):
@@ -177,10 +181,25 @@ class MatchMatePlugin(Star):
         return f"后台观赛已开启：{watch.fixture.title}\n每{engine.poll_seconds}秒检查，目标为事件发生后{watch.delay}秒交流。\n{binding}\n无需再逐条通知我进球；已有事件不会补报。发送 /看球 停止 全部 可退出你在当前聊天开启的观赛。"
 
     def _known_candidates(self, event: AstrMessageEvent) -> set[str]:
-        saved_at, refs = self._candidates.get(
-            (event.unified_msg_origin, event.get_sender_id()), (0, set())
+        saved = self._candidates.get((event.unified_msg_origin, event.get_sender_id()))
+        return saved.references if saved and time.monotonic() - saved.created_at < 1800 else set()
+
+    def _selecting_pending_watch(self, event: AstrMessageEvent) -> bool:
+        saved = self._candidates.get((event.unified_msg_origin, event.get_sender_id()))
+        if (
+            not saved
+            or not saved.watch_requested
+            or not self._known_candidates(event)
+            or declines_watch(event.message_str)
+        ):
+            return False
+        if confirms_selection(event.message_str):
+            return True
+        query = selection_query(event.message_str)
+        return bool(query) and any(
+            matches_query(item.home, item.away, query, getattr(self.sources, "aliases", None))
+            for item in saved.fixtures
         )
-        return refs if time.monotonic() - saved_at < 1800 else set()
 
     async def _fixtures(
         self, event: AstrMessageEvent, query: str, day: str, source: str
@@ -188,12 +207,16 @@ class MatchMatePlugin(Star):
         self._check_session(event)
         if source not in {"auto", "espn", "dqd"}:
             raise ValueError("数据源仅支持 auto、espn 或 dqd")
+        previous = self._known_candidates(event)
+        pending = self._selecting_pending_watch(event)
         fixtures = await self.sources.search(query, self._day(day), source)
         if len(self._candidates) >= 60:
             self._candidates.pop(next(iter(self._candidates)))
-        self._candidates[(event.unified_msg_origin, event.get_sender_id())] = (
+        self._candidates[(event.unified_msg_origin, event.get_sender_id())] = CandidateSelection(
             time.monotonic(),
-            {f"{item.source}:{item.id}" for item in fixtures[:30]},
+            fixtures[:30],
+            watch_intent(event.message_str)
+            or (pending and any(f"{item.source}:{item.id}" in previous for item in fixtures)),
         )
         return fixtures
 
@@ -293,7 +316,8 @@ class MatchMatePlugin(Star):
             for watch in self.engine.watches.values()
             if watch.session == event.unified_msg_origin
         ]
-        if not watches and not relevant_message(event.message_str):
+        selecting = self._selecting_pending_watch(event)
+        if not watches and not selecting and not relevant_message(event.message_str):
             return
         available = set(req.func_tool.names()) if req.func_tool else set()
         visible = [name for name in TOOL_NAMES if name in available]
@@ -305,6 +329,10 @@ class MatchMatePlugin(Star):
             if not watches
             else "当前聊天已开启的后台观赛：" + "；".join(watch.fixture.title for watch in watches)
         )
+        if selecting:
+            status += (
+                "用户此前已明确要求陪看，本条正在确认最近的候选；继续调用观赛工具，以实际开启为准。"
+            )
         req.system_prompt = (req.system_prompt or "") + runtime_hint(visible, status)
 
     def _status(self, event: AstrMessageEvent, *, for_model: bool = False) -> str:
@@ -446,7 +474,7 @@ class MatchMatePlugin(Star):
             source(string): 默认auto，先ESPN、找不到自动懂球帝；可指定espn或dqd。
         """
         explicit = watch_intent(event.message_str)
-        if not explicit and not confirms_selection(event.message_str):
+        if not explicit and not self._selecting_pending_watch(event):
             return "用户本条消息没有明确的观赛订阅意图；请先请用户指定要一起看的比赛。"
         try:
             if match_ref and re.match(r"^(?:\d+$|espn:|dqd:|https?://)", match_ref):

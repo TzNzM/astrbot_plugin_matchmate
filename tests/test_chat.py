@@ -110,7 +110,7 @@ async def test_regular_discussion_and_explicit_optout_do_not_subscribe(plugin):
 
 async def test_confirmation_only_uses_recent_candidates_of_same_user_and_chat(plugin):
     plugin.sources.search.return_value = [fixture()]
-    await plugin.find_matches(event("今晚中国U17有比赛吗"), "中国U17")
+    await plugin.find_matches(event("陪我看今晚中国U17比赛"), "中国U17")
     answer = await plugin.watch_match(event("就这场"), match_ref="dqd:123")
     assert "已开启" in answer
     plugin._start.reset_mock()
@@ -124,8 +124,39 @@ async def test_confirmation_only_uses_recent_candidates_of_same_user_and_chat(pl
 
 
 async def test_expired_candidates_are_not_confirmation(plugin):
-    plugin._candidates[("chat1", "user1")] = (time.monotonic() - 1801, {"dqd:123"})
+    plugin.sources.search.return_value = [fixture()]
+    await plugin.find_matches(event("陪我看中国U17比赛"), "中国U17")
+    plugin._candidates[("chat1", "user1")].created_at = time.monotonic() - 1801
     await plugin.watch_match(event("就这场"), match_ref="dqd:123")
+    plugin._start.assert_not_awaited()
+
+
+async def test_named_reply_to_ambiguous_watch_request_can_select_known_candidate(plugin):
+    plugin.sources.search.return_value = [fixture(), fixture("124", "巴西U17", "英格兰U17")]
+    await plugin.watch_match(event("陪我看今晚的17比赛"), query="U17")
+    req = SimpleNamespace(
+        system_prompt="人设", func_tool=SimpleNamespace(names=lambda: list(TOOL_NAMES))
+    )
+    await plugin.inform_runtime(event("中国那场"), req)
+    assert "正在确认最近的候选" in req.system_prompt
+    plugin.sources.search.return_value = [fixture()]
+    answer = await plugin.watch_match(event("中国U17那场"), query="中国U17")
+    assert "已开启" in answer
+    plugin._start.assert_awaited_once()
+
+
+async def test_plain_schedule_query_does_not_authorize_followup_subscription(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    await plugin.find_matches(event("中国U17今天有比赛吗"), "中国U17")
+    await plugin.watch_match(event("好的"), match_ref="dqd:123")
+    plugin._start.assert_not_awaited()
+
+
+async def test_unrelated_reply_or_refusal_does_not_confirm_pending_watch(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    await plugin.find_matches(event("陪我看中国U17比赛"), "中国U17")
+    for text in ("今天吃面", "不用陪我看中国U17"):
+        await plugin.watch_match(event(text), query="中国U17")
     plugin._start.assert_not_awaited()
 
 
