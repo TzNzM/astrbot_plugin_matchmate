@@ -30,6 +30,7 @@ class WatchEngine:
         poll_seconds: int = 90,
         halftime_seconds: int = 780,
         kinds: set[str] | None = None,
+        phase_reports: bool = True,
         now: Callable[[], float] = time.time,
     ):
         self.sources, self.store = sources, store
@@ -37,11 +38,19 @@ class WatchEngine:
         self.poll_seconds = max(30, min(300, poll_seconds))
         self.halftime_seconds = max(60, min(900, halftime_seconds))
         self.kinds = kinds if kinds is not None else {"goal", "red_card", "penalty", "var"}
+        self.phase_reports = phase_reports
         self.watches = store.load()
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def start(
-        self, session: str, owner: str, fixture: Fixture, *, delay: int = 120, dqd_id: str = ""
+        self,
+        session: str,
+        owner: str,
+        fixture: Fixture,
+        *,
+        delay: int = 120,
+        dqd_id: str = "",
+        alternate: Fixture | None = None,
     ) -> Watch:
         watch_id = hashlib.sha256(f"{session}|{fixture.source}|{fixture.id}".encode()).hexdigest()[
             :20
@@ -52,7 +61,9 @@ class WatchEngine:
             raise ValueError("当前聊天最多同时跟踪 3 场比赛，请先停止一场")
         if len(self.watches) >= 30:
             raise ValueError("插件当前最多跟踪 30 个观赛订阅")
-        snapshot = await self.sources.snapshot(fixture, dqd_id)
+        snapshot = await self.sources.snapshot(
+            fixture, dqd_id, **({"alternate": alternate} if alternate else {})
+        )
         if snapshot.state == "finished":
             raise ValueError("这场比赛已经结束，请选择未开赛或正在进行的比赛")
         now = self.now()
@@ -60,11 +71,12 @@ class WatchEngine:
             id=watch_id,
             session=session,
             owner=owner,
-            fixture=snapshot.fixture if fixture.source == "dqd" else fixture,
+            fixture=fixture,
             started_at=now,
             expires_at=max(now, fixture.kickoff) + 6 * 3600,
             delay=max(90, min(120, int(delay))),
             dqd_id=dqd_id,
+            alternate=alternate,
             seen={event.key: event.fingerprint for event in snapshot.incidents},
             known=snapshot.incidents[-300:],
             last_minute=snapshot.minute,
@@ -72,8 +84,9 @@ class WatchEngine:
             last_source=snapshot.fixture.source,
             last_period=snapshot.period,
             last_success=now,
+            halftime_at=now if snapshot.state == "halftime" else 0,
         )
-        watch.next_poll = self._next_poll(snapshot, now)
+        watch.next_poll = self._next_poll(snapshot, now, watch.halftime_at)
         # Another start request may have completed while the network was in flight.
         if watch_id in self.watches:
             return self.watches[watch_id]
@@ -83,6 +96,8 @@ class WatchEngine:
         ):
             raise ValueError("观赛订阅数量已达到限制，请先停止一场")
         self.watches[watch_id] = watch
+        if self.phase_reports and snapshot.state == "halftime":
+            self._ingest(watch, snapshot, now)
         self.store.save(self.watches)
         return watch
 
@@ -101,14 +116,39 @@ class WatchEngine:
         self.store.save(self.watches)
         return removed
 
-    def _next_poll(self, snapshot: Snapshot, now: float) -> float:
+    def _next_poll(self, snapshot: Snapshot, now: float, halftime_at: float = 0) -> float:
         if snapshot.state == "halftime":
-            return now + self.halftime_seconds
+            return max(now + self.poll_seconds, (halftime_at or now) + self.halftime_seconds)
         if snapshot.state == "pre" and snapshot.fixture.kickoff - now > 900:
             return now + min(900, snapshot.fixture.kickoff - now - 600)
         return now + self.poll_seconds
 
     def _ingest(self, watch: Watch, snapshot: Snapshot, now: float) -> None:
+        if (
+            self.phase_reports
+            and (
+                watch.last_period == 1
+                or (
+                    watch.started_at < watch.fixture.kickoff + 2700
+                    and "phase:halftime" not in watch.seen
+                )
+            )
+            and snapshot.period == 2
+            and snapshot.state == "live"
+            and snapshot.minute <= 60
+            and (snapshot.halftime_score or watch.halftime_at)
+        ):
+            # A reload or source delay can skip HT. Use the explicit half-time
+            # score and facts already observed in period one, never later goals.
+            halftime = Snapshot(
+                watch.fixture,
+                "halftime",
+                watch.last_minute,
+                [event for event in watch.known if watch.last_period == 1 or event.minute <= 45],
+                score=snapshot.halftime_score or watch.last_score,
+                period=1,
+            )
+            self._queue_report(watch, halftime, now, late=True)
         if (
             snapshot.fixture.source == "dqd"
             and snapshot.score != watch.last_score
@@ -201,9 +241,51 @@ class WatchEngine:
         watch.last_score, watch.last_source = snapshot.score, snapshot.fixture.source
         watch.failures = 0
         watch.last_error = ""
-        watch.next_poll = self._next_poll(snapshot, now)
+        if snapshot.state == "halftime" and not watch.halftime_at:
+            watch.halftime_at = now
+        watch.next_poll = self._next_poll(snapshot, now, watch.halftime_at)
         if snapshot.state == "finished" and not watch.finished_at:
             watch.finished_at = now
+        if self.phase_reports and snapshot.state in {"halftime", "finished"}:
+            self._queue_report(watch, snapshot, now)
+
+    def _queue_report(
+        self, watch: Watch, snapshot: Snapshot, now: float, *, late: bool = False
+    ) -> None:
+        phase = "halftime" if snapshot.state == "halftime" else "fulltime"
+        marker = "phase:" + phase
+        key = f"{watch.fixture.source}:{marker}"
+        facts, picked = [], []
+        for event in snapshot.incidents:
+            if event.kind not in {"goal", "red_card", "penalty", "var"} or any(
+                event.same_moment(other) for other in picked
+            ):
+                continue
+            picked.append(event)
+            facts.append(f"{event.minute}分钟：{event.text}")
+        label = (
+            ("上半场总结（已进入下半场）" if late else "中场休息")
+            if phase == "halftime"
+            else "比赛结束"
+        )
+        text = (
+            f"{label}，{'半场' if phase == 'halftime' else '最终'}比分 {snapshot.score}。"
+            + "；".join(facts[-12:])
+        )
+        incident = Incident(
+            marker,
+            watch.fixture.source,
+            phase,
+            snapshot.minute,
+            text[:5000],
+            occurred_at=now,
+            score=snapshot.score,
+        )
+        if marker not in watch.seen:
+            watch.seen[marker] = "queued"
+            watch.pending[key] = Pending(incident, now + watch.delay)
+        elif key in watch.pending and not watch.pending[key].rendered_text:
+            watch.pending[key].incident = incident
 
     async def _process(self, watch: Watch) -> None:
         async with self._locks.setdefault(watch.id, asyncio.Lock()):
@@ -226,11 +308,27 @@ class WatchEngine:
             if now < watch.next_poll and not due:
                 return
             try:
-                snapshot = await self.sources.snapshot(watch.fixture, watch.dqd_id)
+                snapshot = await self.sources.snapshot(
+                    watch.fixture,
+                    watch.dqd_id,
+                    **({"alternate": watch.alternate} if watch.alternate else {}),
+                )
                 if snapshot.state == "pre" and watch.last_minute > 0:
                     raise SourceError("Upstream regressed to pre-match state")
                 if snapshot.period <= watch.last_period and snapshot.minute + 2 < watch.last_minute:
                     raise SourceError("Upstream returned an older match clock")
+                if snapshot.fixture.source != watch.fixture.source and watch.last_score:
+                    try:
+                        old_score = tuple(map(int, watch.last_score.split("-")))
+                        new_score = tuple(map(int, snapshot.score.split("-")))
+                        if len(old_score) == len(new_score) == 2 and any(
+                            new < old for new, old in zip(new_score, old_score, strict=True)
+                        ):
+                            raise SourceError(
+                                "Backup returned an older score; waiting for the primary source"
+                            )
+                    except ValueError:
+                        pass
             except (SourceError, ValueError, KeyError, TypeError) as exc:
                 watch.failures += 1
                 watch.last_error = f"读取数据失败：{type(exc).__name__}: {exc}"[:240]
@@ -250,6 +348,14 @@ class WatchEngine:
             due = [
                 item for item in watch.pending.values() if max(item.due_at, item.retry_at) <= now
             ]
+            for item in list(due):
+                if (
+                    item.incident.kind == "fulltime"
+                    and not snapshot.article_id
+                    and now - watch.finished_at < 300
+                ):
+                    item.retry_at = min(watch.finished_at + 300, now + 60)
+                    due.remove(item)
             # A goal may disappear from the full event list while VAR is checking it.
             current_keys = {event.key for event in snapshot.incidents}
             for item in list(due):
@@ -296,6 +402,13 @@ class WatchEngine:
                     watch.pending.pop(item.incident.key, None)
                 watch.last_delivery = self.now()
                 watch.last_error = ""
+                if (
+                    watch.finished_at
+                    and self.now() - watch.finished_at >= 300
+                    and not watch.pending
+                ):
+                    watch.active = False
+                    self.watches.pop(watch.id, None)
                 self.store.save(self.watches)
             except Exception as exc:
                 logger.exception("MatchMate event delivery failed")

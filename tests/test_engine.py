@@ -112,6 +112,7 @@ async def test_cancelled_goal_is_not_sent(rig):
 
 async def test_halftime_sleeps_regular_polling(rig):
     engine, sources, clock, _, _ = rig
+    engine.phase_reports = False
     sources.current.state = "halftime"
     await begin(rig)
     calls = sources.calls
@@ -346,3 +347,128 @@ async def test_current_dqd_pipeline_delivers_once_when_gif_arrives_after_timelin
     clock[0] += 90
     await engine.tick()
     assert len(sent) == 1
+
+
+async def test_halftime_report_is_sent_once_and_does_not_extend_the_pause(rig):
+    engine, sources, clock, rendered, sent = rig
+    watch = await begin(rig)
+    sources.current.state, sources.current.minute = "halftime", 45
+    clock[0] = 2100
+    await engine.tick()
+    assert watch.next_poll == 2880 and not sent
+    clock[0] = 2220
+    await engine.tick()
+    assert len(sent) == 1 and rendered[0][0].kind == "halftime"
+    assert watch.next_poll == 2880
+    clock[0] = 2880
+    await engine.tick()
+    assert len(sent) == 1
+
+
+async def test_starting_at_halftime_queues_a_report_without_waiting_thirteen_minutes(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.state, sources.current.minute = "halftime", 45
+    watch = await begin(rig)
+    assert watch.pending
+    clock[0] = 2120
+    await engine.tick()
+    assert len(sent) == 1 and rendered[0][0].kind == "halftime"
+
+
+async def test_fulltime_report_waits_for_the_article_then_sends_once(rig):
+    engine, sources, clock, rendered, sent = rig
+    await begin(rig)
+    sources.current.state, sources.current.minute = "finished", 90
+    clock[0] = 2100
+    await engine.tick()
+    clock[0] = 2220
+    await engine.tick()
+    assert not rendered and not sent
+    sources.current.article_id = "4001"
+    clock[0] = 2280
+    await engine.tick()
+    assert len(sent) == 1 and rendered[0][0].kind == "fulltime"
+    clock[0] = 2401
+    await engine.tick()
+    assert len(sent) == 1 and not engine.watches
+
+
+async def test_fulltime_without_an_article_eventually_sends_facts_and_finishes(rig):
+    engine, sources, clock, rendered, sent = rig
+    await begin(rig)
+    sources.current.state, sources.current.minute = "finished", 90
+    clock[0] = 2100
+    await engine.tick()
+    clock[0] = 2400
+    await engine.tick()
+    assert len(sent) == 1 and rendered[0][0].kind == "fulltime"
+    assert not engine.watches
+
+
+async def test_phase_report_deduplication_survives_restart(rig):
+    engine, sources, clock, _, sent = rig
+    await begin(rig)
+    sources.current.state, sources.current.minute = "halftime", 45
+    clock[0] = 2100
+    await engine.tick()
+    clock[0] = 2220
+    await engine.tick()
+    restarted = WatchEngine(sources, engine.store, engine.render, engine.send, now=lambda: clock[0])
+    clock[0] = 2880
+    await restarted.tick()
+    assert len(sent) == 1
+
+
+async def test_skipping_ht_during_reload_uses_explicit_half_score_without_later_goals(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.period, sources.current.minute = 1, 45
+    await begin(rig)
+    sources.current.period, sources.current.minute = 2, 50
+    sources.current.halftime_score, sources.current.score = "1-0", "2-0"
+    sources.current.incidents = [
+        Incident("later", "espn", "goal", 49, "下半场又进球", occurred_at=2050)
+    ]
+    clock[0] = 2100
+    await engine.tick()
+    phase = next(
+        p.incident
+        for w in engine.watches.values()
+        for p in w.pending.values()
+        if p.incident.kind == "halftime"
+    )
+    assert "1-0" in phase.text and "下半场又进球" not in phase.text
+    assert "已进入下半场" in phase.text
+
+
+async def test_alternate_fixture_metadata_survives_state_roundtrip(rig):
+    engine, sources, _, _, _ = rig
+    watch = await begin(rig)
+    watch.alternate = Fixture("2001", "espn", "Home", "Away", 1000)
+    engine.store.save(engine.watches)
+    restored = engine.store.load()[watch.id]
+    assert restored.alternate == watch.alternate
+
+
+async def test_backup_cannot_roll_back_the_primary_score_even_with_a_newer_clock(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = Fixture("8001", "dqd", "主队", "客队", 1000)
+    sources.current.score = "4-0"
+    watch = await engine.start("chat1", "user1", sources.current.fixture)
+    sources.current.fixture = Fixture("1001", "espn", "Home", "Away", 1000)
+    sources.current.score, sources.current.minute = "2-0", 15
+    clock[0] += 100
+    await engine.tick()
+    assert watch.last_score == "4-0" and watch.failures == 1
+    assert not rendered and not sent
+
+
+async def test_primary_can_confirm_a_var_score_reversal(rig):
+    engine, sources, clock, _, _ = rig
+    sources.current.fixture = Fixture("8001", "dqd", "主队", "客队", 1000)
+    sources.current.score = "1-0"
+    watch = await engine.start("chat1", "user1", sources.current.fixture)
+    sources.current.score, sources.current.minute = "0-0", 12
+    clock[0] += 100
+    await engine.tick()
+    assert watch.last_score == "0-0" and watch.failures == 0
+    assert any(p.incident.kind == "var" for p in watch.pending.values())

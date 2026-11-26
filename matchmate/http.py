@@ -36,7 +36,7 @@ class JsonClient:
             raise SourceError("Unsupported upstream URL")
         now = time.time()
         if self._blocked_until.get(parts.hostname, 0) > now:
-            raise SourceError("Upstream rate limit is cooling down")
+            raise SourceError("Upstream access is cooling down")
         cached = self._cache.get(url)
         if ttl and cached and now - cached[0] < ttl:
             return cached[1]
@@ -49,8 +49,10 @@ class JsonClient:
         try:
             async with self._semaphore:
                 async with self.session.get(url, allow_redirects=False) as response:
-                    if response.status == 429:
-                        retry = response.headers.get("Retry-After", "60")
+                    if response.status in {403, 429}:
+                        retry = response.headers.get(
+                            "Retry-After", "300" if response.status == 403 else "60"
+                        )
                         seconds = min(300, max(15, int(retry) if retry.isdigit() else 60))
                         self._blocked_until[parts.hostname] = time.time() + seconds
                     if response.status != 200:

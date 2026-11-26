@@ -1,4 +1,7 @@
 {
+  "primary_source": {"description": "默认主数据源", "type": "string", "default": "dqd", "options": ["dqd", "espn"], "hint": "默认懂球帝优先，未找到场次或请求失败时查ESPN；明确指定来源的指令会覆盖此设置。"},
+  "espn_fallback": {"description": "为懂球帝比赛自动匹配ESPN备用", "type": "bool", "default": true, "hint": "按主客队和开球时间唯一匹配；主源失败时使用已关联备用，未匹配时不会猜比赛ID。"},
+  "phase_reports": {"description": "中场和终场搜索战报并主动提示", "type": "bool", "default": true, "hint": "每阶段只提示一次；中场约2分钟后总结，终场等待整篇战报最多5分钟，仍未取得时发送已确认事实。"},
   "poll_seconds": {"description": "比赛进行时的检查间隔（秒）", "type": "int", "default": 90, "hint": "建议90或120；普通HTTP请求，不调用模型。实际限制30～300秒。"},
   "delay_seconds": {"description": "事件发生后的目标延迟（秒）", "type": "int", "default": 120, "hint": "限制90～120秒。已超过目标时间时直接处理；只有比赛分钟的数据只能近似估算。"},
   "halftime_pause_seconds": {"description": "中场暂停常规检查的时长（秒）", "type": "int", "default": 780, "hint": "默认13分钟后恢复检查，以免错过下半场；已排队的上半场事件仍按时处理。"},

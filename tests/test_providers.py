@@ -1,10 +1,11 @@
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
 from matchmate.aliases import matches_query, normalize_team
 from matchmate.http import JsonClient, SourceError
-from matchmate.providers import ESPN, Dongqiudi, ReportParser, event_kind, match_minute
+from matchmate.providers import ESPN, Dongqiudi, ReportParser, Sources, event_kind, match_minute
 
 
 def test_espn_goal_wallclock_and_names(espn_payload):
@@ -215,3 +216,98 @@ async def test_current_dqd_endpoint_is_used_when_legacy_report_field_is_absent()
     assert snapshot.score == "1-0" and snapshot.article_id == ""
     assert snapshot.incidents[0].id == "gif:3001"
     assert snapshot.report and "3001.html" in snapshot.report[0][1]
+
+
+async def test_espn_scoreboard_switches_domains_and_remembers_the_working_one(espn_payload):
+    from datetime import date
+
+    class Client:
+        calls = []
+
+        async def get(self, url, **kwargs):
+            self.calls.append(url)
+            if "site.api.espn.com" in url:
+                raise SourceError("Upstream HTTP 403: site.api.espn.com")
+            return {"events": [espn_payload["header"]]}
+
+    client = Client()
+    provider = ESPN(client)
+    provider.preferred_host = "site.api.espn.com"
+    fixtures = await provider.fixtures(date(2026, 11, 26), "uefa.europa.conf")
+    assert [item.id for item in fixtures] == ["1001"]
+    assert provider.preferred_host == "site.web.api.espn.com"
+    assert sum("site.api.espn.com" in url for url in client.calls) == 1
+
+
+async def test_espn_summary_uses_the_secondary_domain_when_one_is_forbidden(espn_payload):
+    class Client:
+        async def get(self, url, **kwargs):
+            if "site.web.api.espn.com" in url:
+                raise SourceError("Upstream HTTP 403")
+            return espn_payload
+
+    provider = ESPN(Client())
+    snapshot = await provider.snapshot("1001")
+    assert snapshot.fixture.id == "1001"
+    assert provider.preferred_host == "site.api.espn.com"
+
+
+async def test_forbidden_http_host_is_cooled_down_without_repeated_requests():
+    class Response:
+        status, headers = 403, {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Session:
+        closed, calls = False, 0
+
+        def get(self, *args, **kwargs):
+            self.calls += 1
+            return Response()
+
+    client = JsonClient()
+    client.session = Session()
+    with pytest.raises(SourceError, match="403"):
+        await client.get("https://site.api.espn.com/example")
+    with pytest.raises(SourceError, match="cooling down"):
+        await client.get("https://site.api.espn.com/another")
+    assert client.session.calls == 1
+
+
+async def test_dqd_polling_falls_back_only_to_the_bound_espn_fixture():
+    from matchmate.models import Fixture, Snapshot
+
+    primary = Fixture("1001", "dqd", "主队", "客队", 1000)
+    backup = Fixture("2001", "espn", "Home", "Away", 1000)
+    sources = Sources(None)
+    sources.dqd.snapshot = AsyncMock(side_effect=SourceError("temporary failure"))
+    sources.espn.snapshot = AsyncMock(return_value=Snapshot(backup, "live", 50))
+    result = await sources.snapshot(primary, alternate=backup)
+    assert result.fixture.id == "2001"
+    sources.espn.snapshot.assert_awaited_once_with("2001", "all")
+    sources.espn.snapshot.reset_mock()
+    with pytest.raises(SourceError):
+        await sources.snapshot(primary)
+    sources.espn.snapshot.assert_not_awaited()
+
+
+async def test_phase_evidence_finds_report_link_and_excludes_later_half_goals():
+    from matchmate.models import Fixture, Incident, Snapshot
+
+    fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    snapshot = Snapshot(
+        fixture,
+        "live",
+        52,
+        article_id="4001",
+        report=[(20, "上半场进球"), (50, "下半场进球")],
+        period=2,
+    )
+    phase = Incident("phase:halftime", "dqd", "halftime", 48, "半场比分1-0")
+    evidence = await Sources(None).evidence(snapshot, [phase], "")
+    assert "4001.html" in evidence[0]
+    assert "上半场进球" in evidence and "下半场进球" not in evidence

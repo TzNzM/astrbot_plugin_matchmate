@@ -1,19 +1,20 @@
 # MatchMate for AstrBot
 
-Watch an explicitly selected football match with your AstrBot companion. MatchMate polls public ESPN match events, uses Dongqiudi as a Chinese-report fallback, and responds with the current chat's persona after a configurable event-relative delay.
+Watch an explicitly selected football match with your AstrBot companion. MatchMate prefers Dongqiudi by default, retains ESPN as a configurable alternative and mapped fallback, and responds with the current chat's persona after a configurable event-relative delay. Halftime and full-time reports are delivered once per watched match.
 
 [中文说明](README.md)
 
 ## Features
 
 - Explicit per-chat subscriptions; no automatic subscription to every match.
-- Start by team names and date without finding numeric IDs. Search automatically falls back to Dongqiudi when ESPN has no matching fixture; ambiguous matches require clarification.
+- Start by team names and date without finding numeric IDs. The default search tries Dongqiudi then ESPN; ambiguous matches require clarification.
 - Explicit, recognizable watch requests are resolved by the plugin before the model replies, when the watch tool is permitted. Event tracking is not replaced with halftime/full-time scheduled tasks.
 - Goals, red cards, penalties and VAR updates, with a mid-match baseline to skip old incidents.
 - Default 90-second polling and a target of 120 seconds **after the event**, not after discovery.
 - No model calls while polling. Optional AI reactions use the existing chat provider, persona and recent context. Plain-text mode makes no model calls at all.
 - Halftime polling pause, final queue draining, persistent state, cancellation and bounded delivery retries.
-- ESPN-first data adapters, with a fixture-to-report mapping for Dongqiudi. No paid sports API or upstream API key is required by the current implementation.
+- Configurable `primary_source` (`dqd` by default), unique cross-provider fixture mapping and two ESPN domain routes. No paid sports API or upstream API key is required.
+- Halftime report after about two minutes; final report waits up to five minutes for an article, then uses confirmed facts if no full-report link was returned. Persistent phase markers prevent duplicates after restart.
 
 ## Install
 

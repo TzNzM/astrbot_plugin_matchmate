@@ -35,6 +35,8 @@ def test_installable_package_only_contains_runtime_files(tmp_path):
         assert metadata["version"] == __version__
         assert len(archive.read("LICENSE")) > 30000
         schema = json.loads(archive.read("_conf_schema.json"))
+        assert schema["primary_source"]["default"] == "dqd"
+        assert schema["phase_reports"]["default"] is True
         assert schema["delay_seconds"]["default"] == 120
         assert schema["poll_seconds"]["default"] == 90
     assert path.stat().st_size < 16 * 1024 * 1024

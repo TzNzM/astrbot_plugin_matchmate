@@ -23,6 +23,7 @@ DEFAULT_LEAGUES = [
     "fra.1",
     "uefa.champions",
     "uefa.europa",
+    "uefa.europa.conf",
     "fifa.world",
     "chn.1",
 ]
@@ -108,6 +109,44 @@ class ESPN:
     def __init__(self, client: JsonClient, leagues: list[str] | None = None):
         self.client = client
         self.leagues = leagues or DEFAULT_LEAGUES
+        self.preferred_host = "site.web.api.espn.com"
+
+    def _hosts(self) -> list[str]:
+        return [
+            self.preferred_host,
+            "site.api.espn.com"
+            if self.preferred_host == "site.web.api.espn.com"
+            else "site.web.api.espn.com",
+        ]
+
+    async def _scoreboard(self, league: str, day: str) -> dict:
+        errors = []
+        for host in self._hosts():
+            try:
+                payload = await self.client.get(
+                    f"https://{host}/apis/site/v2/sports/soccer/{league}/scoreboard?dates={day}",
+                    ttl=60,
+                )
+                if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+                    raise SourceError("Scoreboard is missing its events list")
+                self.preferred_host = host
+                return payload
+            except (SourceError, ValueError, KeyError, TypeError) as exc:
+                errors.append(f"{host}: {exc}")
+        raise SourceError("ESPN scoreboard unavailable: " + "; ".join(errors))
+
+    async def match_fixture(self, fixture: Fixture, custom=None) -> Fixture | None:
+        if not fixture.kickoff:
+            return None
+        candidates = await self.fixtures(datetime.fromtimestamp(fixture.kickoff, CHINA).date())
+        matches = [
+            item
+            for item in candidates
+            if abs(item.kickoff - fixture.kickoff) < 1200
+            and normalize_team(item.home, custom) == normalize_team(fixture.home, custom)
+            and normalize_team(item.away, custom) == normalize_team(fixture.away, custom)
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def fixture(event: dict, league: str = "all") -> Fixture:
@@ -136,9 +175,8 @@ class ESPN:
         output: dict[str, Fixture] = {}
         successes = 0
         for date_value in dates:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={date_value}"
             try:
-                payload = await self.client.get(url, ttl=60)
+                payload = await self._scoreboard(league, date_value)
                 successes += 1
             except SourceError:
                 if league != "all":
@@ -237,18 +275,18 @@ class ESPN:
         validate_id(fixture_id)
         if not re.fullmatch(r"[a-z0-9_.-]{1,40}", league):
             raise ValueError("联赛标识格式不正确")
-        # site.api was fresher in live sampling; site.web is a secondary ESPN route.
-        paths = [
-            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/summary?event={fixture_id}",
-            f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{league}/summary?event={fixture_id}&contentorigin=espn&lang=en&region=us",
-        ]
-        for index, url in enumerate(paths):
+        errors = []
+        for host in self._hosts():
+            url = f"https://{host}/apis/site/v2/sports/soccer/{league}/summary?event={fixture_id}"
+            if host == "site.web.api.espn.com":
+                url += "&contentorigin=espn&lang=en&region=us"
             try:
-                return self.parse(await self.client.get(url, ttl=5), fixture_id, league)
-            except (SourceError, KeyError, TypeError, ValueError):
-                if index:
-                    raise SourceError("Both ESPN detail routes are unavailable") from None
-        raise SourceError("ESPN detail is unavailable")
+                snapshot = self.parse(await self.client.get(url, ttl=5), fixture_id, league)
+                self.preferred_host = host
+                return snapshot
+            except (SourceError, KeyError, TypeError, ValueError) as exc:
+                errors.append(f"{host}: {exc}")
+        raise SourceError("ESPN detail unavailable: " + "; ".join(errors))
 
 
 class Dongqiudi:
@@ -320,6 +358,10 @@ class Dongqiudi:
                     "minute": sample.get("minute"),
                     "minute_extra": sample.get("minute_extra"),
                     "period": sample.get("minute_period"),
+                    "half_score": f"{sample['hts_A']}-{sample['hts_B']}"
+                    if sample.get("hts_A") not in (None, "")
+                    and sample.get("hts_B") not in (None, "")
+                    else "",
                 }
             }
         except (SourceError, ValueError, KeyError, TypeError):
@@ -529,31 +571,37 @@ class Dongqiudi:
             report=dynamic_paragraphs + paragraphs,
             fetched_at=time.time(),
             period={"1H": 1, "HT": 1, "2H": 2, "FT": 2, "ET1": 3, "ET2": 4}.get(period, 0),
+            halftime_score=str(match.get("half_score") or ""),
         )
 
 
 class Sources:
-    def __init__(self, client: JsonClient, leagues=None, aliases=None):
+    def __init__(self, client: JsonClient, leagues=None, aliases=None, primary_source: str = "dqd"):
         self.client = client
         self.espn = ESPN(client, leagues)
         self.dqd = Dongqiudi(client)
         self.aliases = aliases or {}
+        if primary_source not in {"dqd", "espn"}:
+            raise ValueError("主数据源仅支持 dqd 或 espn")
+        self.primary_source = primary_source
 
     async def search(self, query: str, day: date, source: str = "auto") -> list[Fixture]:
         if source not in {"auto", "espn", "dqd"}:
             raise ValueError("数据源仅支持 auto、espn 或 dqd")
         if source == "auto":
-            espn_error = False
+            primary_error = False
             try:
-                fixtures = await self.search(query, day, "espn")
+                fixtures = await self.search(query, day, self.primary_source)
                 if fixtures:
                     return fixtures
             except SourceError:
-                espn_error = True
+                primary_error = True
             try:
-                return await self.search(query, day, "dqd")
+                return await self.search(
+                    query, day, "espn" if self.primary_source == "dqd" else "dqd"
+                )
             except SourceError:
-                if espn_error:
+                if primary_error:
                     raise SourceError("ESPN 与懂球帝赛程暂时均不可用，请稍后重试") from None
                 raise
         provider = self.dqd if source == "dqd" else self.espn
@@ -564,9 +612,16 @@ class Sources:
             if not query or matches_query(item.home, item.away, query, self.aliases)
         ]
 
-    async def snapshot(self, fixture: Fixture, dqd_id: str = "") -> Snapshot:
+    async def snapshot(
+        self, fixture: Fixture, dqd_id: str = "", *, alternate: Fixture | None = None
+    ) -> Snapshot:
         if fixture.source == "dqd":
-            return await self.dqd.snapshot(fixture.id)
+            try:
+                return await self.dqd.snapshot(fixture.id)
+            except SourceError:
+                if alternate and alternate.source == "espn":
+                    return await self.espn.snapshot(alternate.id, alternate.league)
+                raise
         try:
             return await self.espn.snapshot(fixture.id, fixture.league)
         except SourceError:
@@ -577,12 +632,29 @@ class Sources:
     async def evidence(self, snapshot: Snapshot, events: list[Incident], dqd_id: str) -> list[str]:
         """Return only nearby event paragraphs, never the report's final-score intro."""
         paragraphs = snapshot.report
+        article_id = snapshot.article_id
         if dqd_id and not paragraphs:
             try:
                 alternate = await self.dqd.snapshot(dqd_id)
                 paragraphs = alternate.report
+                article_id = alternate.article_id
             except SourceError:
-                return []
+                pass
+        phase = next((event for event in events if event.kind in {"halftime", "fulltime"}), None)
+        if phase:
+            cutoff = (
+                min(45, phase.minute)
+                if phase.kind == "halftime" and snapshot.period >= 2
+                else phase.minute
+            )
+            result = [text for minute, text in paragraphs if minute <= cutoff][-12:]
+            if article_id:
+                result.insert(0, f"本场战报：https://m.dongqiudi.com/article/{article_id}.html")
+            else:
+                result.insert(
+                    0, "本次未取得本场整篇战报链接；只总结已确认赛况，不声称网站没有战报。"
+                )
+            return result
         article_ids = [event.id[4:] for event in events if event.id.startswith("gif:")]
         exact = [
             text

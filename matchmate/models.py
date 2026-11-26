@@ -83,6 +83,7 @@ class Snapshot:
     report: list[tuple[int, str]] = field(default_factory=list)
     fetched_at: float = 0
     period: int = 0
+    halftime_score: str = ""
 
 
 @dataclass
@@ -104,6 +105,7 @@ class Watch:
     expires_at: float
     delay: int = 120
     dqd_id: str = ""
+    alternate: Fixture | None = None
     seen: dict[str, str] = field(default_factory=dict)
     known: list[Incident] = field(default_factory=list)
     pending: dict[str, Pending] = field(default_factory=dict)
@@ -117,6 +119,7 @@ class Watch:
     last_period: int = 0
     failures: int = 0
     finished_at: float = 0
+    halftime_at: float = 0
     active: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -126,6 +129,8 @@ class Watch:
     def from_dict(cls, data: dict[str, Any]) -> Watch:
         value = dict(data)
         value["fixture"] = Fixture(**value["fixture"])
+        if value.get("alternate"):
+            value["alternate"] = Fixture(**value["alternate"])
         value["known"] = [Incident(**item) for item in value.get("known", [])]
         value["pending"] = {
             key: Pending(**{**item, "incident": Incident(**item["incident"])})

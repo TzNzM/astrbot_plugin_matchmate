@@ -210,7 +210,7 @@ async def test_hook_reports_actual_subscriptions_in_this_chat_only(plugin):
 
 @pytest.mark.parametrize("primary", [[], SourceError("not available")])
 async def test_auto_search_falls_back_to_dqd(primary):
-    sources = Sources(None)
+    sources = Sources(None, primary_source="espn")
     if isinstance(primary, Exception):
         sources.espn.fixtures = AsyncMock(side_effect=primary)
     else:
@@ -222,11 +222,31 @@ async def test_auto_search_falls_back_to_dqd(primary):
 
 
 async def test_auto_search_prefers_espn_when_it_covers_match():
-    sources = Sources(None)
+    sources = Sources(None, primary_source="espn")
     sources.espn.fixtures = AsyncMock(return_value=[fixture(source="espn")])
     sources.dqd.fixtures = AsyncMock()
     assert (await sources.search("中国U17", date.today()))[0].source == "espn"
     sources.dqd.fixtures.assert_not_awaited()
+
+
+async def test_default_auto_search_prefers_dongqiudi_without_contacting_espn():
+    sources = Sources(None)
+    sources.dqd.fixtures = AsyncMock(return_value=[fixture()])
+    sources.espn.fixtures = AsyncMock()
+    assert (await sources.search("中国U17", date.today()))[0].source == "dqd"
+    sources.espn.fixtures.assert_not_awaited()
+
+
+@pytest.mark.parametrize("missing", [[], SourceError("temporarily unavailable")])
+async def test_default_auto_search_falls_back_to_espn(missing):
+    sources = Sources(None)
+    sources.dqd.fixtures = (
+        AsyncMock(side_effect=missing)
+        if isinstance(missing, Exception)
+        else AsyncMock(return_value=missing)
+    )
+    sources.espn.fixtures = AsyncMock(return_value=[fixture(source="espn")])
+    assert (await sources.search("中国U17", date.today()))[0].source == "espn"
 
 
 def test_command_date_source_and_natural_language_guards():
@@ -305,3 +325,33 @@ async def test_stalled_model_falls_back_to_factual_notification(plugin, monkeypa
     incident = SimpleNamespace(kind="goal", minute=6, text="比分更新为1-0", source="dqd")
     text = await plugin._render(SimpleNamespace(session="chat1", fixture=fixture()), [incident], [])
     assert "1-0" in text
+
+
+async def test_phase_summary_preserves_report_link_even_if_model_omits_it(plugin):
+    plugin.context = SimpleNamespace(
+        conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value=None)),
+        persona_manager=SimpleNamespace(
+            resolve_selected_persona=AsyncMock(return_value=(None, {"prompt": "人设"}, None, False))
+        ),
+        get_current_chat_provider_id=AsyncMock(return_value="test"),
+        llm_generate=AsyncMock(return_value=SimpleNamespace(completion_text="上半场1-0领先。")),
+    )
+    incident = SimpleNamespace(kind="halftime", minute=45, text="半场比分1-0", source="dqd")
+    text = await plugin._render(
+        SimpleNamespace(session="chat1", fixture=fixture()),
+        [incident],
+        ["本场战报：https://m.dongqiudi.com/article/4001.html"],
+    )
+    assert "本场战报：https://m.dongqiudi.com/article/4001.html" in text
+
+
+async def test_phase_plain_text_labels_a_clip_as_related_dynamics(plugin):
+    plugin.config["ai_reply"] = False
+    incident = SimpleNamespace(kind="halftime", minute=45, text="半场比分1-0", source="dqd")
+    text = await plugin._render(
+        SimpleNamespace(session="chat1", fixture=fixture()),
+        [incident],
+        ["第20分钟，进球（https://m.dongqiudi.com/article/3001.html）"],
+    )
+    assert "相关动态：https://m.dongqiudi.com/article/3001.html" in text
+    assert "本场战报：" not in text

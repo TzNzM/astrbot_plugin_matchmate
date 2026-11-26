@@ -17,7 +17,8 @@ async def check(module):
     from astrbot.core.provider.register import llm_tools
 
     plugin = module.MatchMatePlugin(
-        SimpleNamespace(get_llm_tool_manager=lambda: llm_tools), {"ai_reply": False}
+        SimpleNamespace(get_llm_tool_manager=lambda: llm_tools),
+        {"ai_reply": False, "espn_fallback": False},
     )
     assert plugin._reference("espn:123")[0:2] == ("espn", "123")
     assert plugin._reference("https://m.dongqiudi.com/matchDetail/456/live")[0:2] == ("dqd", "456")

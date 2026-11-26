@@ -104,7 +104,11 @@ def automatic_watch_query(text: str, custom=None) -> tuple[str, str, str] | None
         query = age
     else:
         return None
-    return query, day, "dqd" if "懂球帝" in text else "auto"
+    return (
+        query,
+        day,
+        "dqd" if "懂球帝" in text else ("espn" if re.search(r"\bespn\b", text, re.I) else "auto"),
+    )
 
 
 def query_parts(text: str) -> tuple[str, str, str]:
@@ -172,7 +176,7 @@ def relevant_message(text: str) -> bool:
     )
 
 
-def runtime_hint(visible: list[str], status: str) -> str:
+def runtime_hint(visible: list[str], status: str, primary_source: str = "dqd") -> str:
     prefix = f"\n[看球搭子 MatchMate {VERSION} 运行状态]\n{status}\n"
     if "football_watch_match" not in visible:
         return prefix + (
@@ -183,11 +187,10 @@ def runtime_hint(visible: list[str], status: str) -> str:
     return prefix + (
         f"本轮实际可用工具：{', '.join(visible)}。\n"
         "用户明确要求陪看、跟踪或提醒比赛时，调用 football_watch_match，"
-        "把球队/年龄组填入 query，日期填入 day，source 默认 auto；插件自行查 ESPN，"
-        "找不到会自动查懂球帝并取得比赛ID。用户只说U17或17比赛时，可先查候选，"
+        f"把球队/年龄组填入 query，日期填入 day，source 默认 auto；当前默认{'懂球帝' if primary_source == 'dqd' else 'ESPN'}优先，另一来源备用，自动取得比赛ID。用户只说U17或17比赛时，可先查候选，"
         "有多个候选只问是哪两队，不要擅自选择，也不要让用户找数字ID。"
         "必须收到工具返回的成功结果才说已开启；不能只口头答应，不能让用户再逐条通知进球。"
-        "不要用future_task或半场/终场定时任务代替观赛订阅；重大事件轮询由看球插件自身负责。"
+        "不要用future_task或半场/终场定时任务代替观赛订阅；重大事件轮询及中场/终场战报由看球插件自身负责。"
         "查状态用 football_watch_status，取消用 football_stop_watching。"
         "资料或普通比分讨论不代表同意开启。只需用原来的人设自然回复，技术ID无需展示给用户。\n"
     )
