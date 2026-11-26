@@ -1,0 +1,429 @@
+"""ESPN events and Dongqiudi reports, normalized behind one small interface."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
+from urllib.parse import urlencode
+
+from .aliases import matches_query, normalize_team
+from .http import JsonClient, SourceError
+from .models import Fixture, Incident, Snapshot, parse_timestamp
+
+CHINA = timezone(timedelta(hours=8))
+DEFAULT_LEAGUES = [
+    "eng.1",
+    "esp.1",
+    "ger.1",
+    "ita.1",
+    "fra.1",
+    "uefa.champions",
+    "uefa.europa",
+    "fifa.world",
+    "chn.1",
+]
+
+
+def match_minute(display: str, value: float = 0) -> int:
+    parts = re.findall(r"\d+", str(display))
+    return sum(map(int, parts[:2])) if parts else math.ceil(float(value or 0) / 60)
+
+
+def validate_id(value: str) -> str:
+    if not re.fullmatch(r"\d{1,14}", str(value)):
+        raise ValueError("比赛 ID 必须为数字")
+    return str(value)
+
+
+def event_kind(text: str, *, scoring: bool = False) -> str:
+    value = text.lower().replace("_", " ").replace("-", " ")
+    if re.search(r"\b(?:var|fvs)\b", value) or any(
+        term in value
+        for term in ("cancel", "disallow", "video review", "review", "无效", "取消", "改判")
+    ):
+        return "var"
+    if any(term in value for term in ("red card", "second yellow", "红牌", "两黄", "染红", "罚下")):
+        return "red_card"
+    if (
+        scoring
+        or (re.search(r"\bgoal\b", value) and "goal kick" not in value)
+        or re.search(r"破门|扳平|反超|点射.*领先", value)
+    ):
+        return "goal"
+    if "penalty" in value or re.search(r"判.*点球|送点|点球.*判", value):
+        return "penalty"
+    return ""
+
+
+class ReportParser(HTMLParser):
+    """Extract paragraph text, ignoring scripts, media, comments and page chrome."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.paragraphs: list[str] = []
+        self._buffer: list[str] = []
+        self._ignored = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style"}:
+            self._ignored += 1
+        if tag in {"p", "div", "br", "h2", "h3"}:
+            self._flush()
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style"}:
+            self._ignored = max(0, self._ignored - 1)
+        if tag in {"p", "div", "h2", "h3"}:
+            self._flush()
+
+    def handle_data(self, data):
+        if not self._ignored:
+            self._buffer.append(data)
+
+    def _flush(self):
+        text = re.sub(r"\s+", " ", "".join(self._buffer)).strip()
+        if text:
+            self.paragraphs.append(text)
+        self._buffer.clear()
+
+    def minute_paragraphs(self, body: str) -> list[tuple[int, str]]:
+        self.feed(body)
+        self._flush()
+        output, seen = [], set()
+        for paragraph in self.paragraphs:
+            match = re.match(r"第\s*(\d+)(?:\s*[+＋]\s*(\d+))?\s*分钟[，,:：、\s]*(.*)", paragraph)
+            if match and paragraph not in seen:
+                output.append((int(match[1]) + int(match[2] or 0), paragraph))
+                seen.add(paragraph)
+        return output
+
+
+class ESPN:
+    def __init__(self, client: JsonClient, leagues: list[str] | None = None):
+        self.client = client
+        self.leagues = leagues or DEFAULT_LEAGUES
+
+    @staticmethod
+    def fixture(event: dict, league: str = "all") -> Fixture:
+        competition = (event.get("competitions") or [{}])[0]
+        competitors = competition.get("competitors") or []
+        home = next((x for x in competitors if x.get("homeAway") == "home"), {})
+        away = next((x for x in competitors if x.get("homeAway") == "away"), {})
+        if not event.get("id") or not home or not away:
+            raise SourceError("ESPN fixture is missing participants or ID")
+        urls = event.get("links") or []
+        return Fixture(
+            id=validate_id(str(event["id"])),
+            source="espn",
+            league=league,
+            home=home.get("team", {}).get("displayName", "主队"),
+            away=away.get("team", {}).get("displayName", "客队"),
+            kickoff=parse_timestamp(event.get("date") or competition.get("date")) or 0,
+            url=next((x.get("href", "") for x in urls if "summary" in x.get("rel", [])), ""),
+        )
+
+    async def fixtures(self, day: date, league: str = "all") -> list[Fixture]:
+        if not re.fullmatch(r"[a-z0-9_.-]{1,40}", league):
+            raise ValueError("联赛标识格式不正确")
+        # ESPN calendar days do not share China's midnight. Query both dates.
+        dates = [(day - timedelta(days=1)).strftime("%Y%m%d"), day.strftime("%Y%m%d")]
+        output: dict[str, Fixture] = {}
+        successes = 0
+        for date_value in dates:
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={date_value}"
+            try:
+                payload = await self.client.get(url, ttl=60)
+                successes += 1
+            except SourceError:
+                if league != "all":
+                    continue
+                # The aggregate feed does not support every dated query.
+                groups = await asyncio.gather(
+                    *(self.fixtures(day, item) for item in self.leagues), return_exceptions=True
+                )
+                for group in groups:
+                    if isinstance(group, list):
+                        for fixture in group:
+                            output[fixture.id] = fixture
+                if output:
+                    return list(output.values())
+                raise SourceError("ESPN schedule is temporarily unavailable") from None
+            for event in payload.get("events", []):
+                try:
+                    fixture = self.fixture(event, league)
+                except (SourceError, ValueError):
+                    continue
+                if fixture.kickoff and datetime.fromtimestamp(fixture.kickoff, CHINA).date() == day:
+                    output[fixture.id] = fixture
+        if not successes:
+            raise SourceError("ESPN schedule is temporarily unavailable")
+        return sorted(output.values(), key=lambda fixture: fixture.kickoff)
+
+    @staticmethod
+    def parse(payload: dict, fixture_id: str, league: str = "all") -> Snapshot:
+        header = payload.get("header") or {}
+        fixture = ESPN.fixture(header, league)
+        if fixture.id != fixture_id:
+            raise SourceError("ESPN returned a different fixture")
+        competition = header["competitions"][0]
+        status = competition.get("status") or {}
+        status_type = status.get("type") or {}
+        code = status_type.get("name", "").upper()
+        state = status_type.get("state", "pre")
+        if "HALFTIME" in code or "HALF_TIME" in code:
+            state = "halftime"
+        elif any(item in code for item in ("POSTPON", "CANCEL", "ABANDON", "SUSPEND")):
+            state = "paused"
+        elif state == "post":
+            state = "finished"
+        elif state == "in":
+            state = "live"
+        competitors = competition.get("competitors") or []
+        sides = {str(item.get("id")): item.get("homeAway", "") for item in competitors}
+        scores = {item.get("homeAway"): str(item.get("score", "0")) for item in competitors}
+        events = []
+        for entry in payload.get("keyEvents") or []:
+            if entry.get("shootout"):
+                continue
+            event_type = entry.get("type") or {}
+            description = entry.get("text") or entry.get("shortText") or event_type.get("text", "")
+            kind = event_kind(
+                event_type.get("text", "") + " " + description,
+                scoring=bool(entry.get("scoringPlay")),
+            )
+            if not kind or not entry.get("id"):
+                continue
+            clock = entry.get("clock") or {}
+            score_match = re.search(r"Goal!\s+.+?\s+(\d+),\s+.+?\s+(\d+)\.", description)
+            participants = entry.get("participants") or []
+            events.append(
+                Incident(
+                    id=str(entry["id"]),
+                    source="espn",
+                    kind=kind,
+                    minute=match_minute(clock.get("displayValue", ""), clock.get("value", 0)),
+                    text=description[:1200],
+                    side=sides.get(str((entry.get("team") or {}).get("id")), ""),
+                    player=(
+                        participants[0].get("athlete", {}).get("displayName", "")
+                        if participants
+                        else ""
+                    ),
+                    occurred_at=parse_timestamp(entry.get("wallclock")),
+                    score=f"{score_match[1]}-{score_match[2]}" if score_match else "",
+                )
+            )
+        return Snapshot(
+            fixture=fixture,
+            state=state,
+            minute=max(
+                match_minute(status.get("displayClock", ""), status.get("clock", 0)),
+                max((item.minute for item in events), default=0),
+                90 if state == "finished" else 0,
+            ),
+            incidents=events,
+            score=f"{scores.get('home', '0')}-{scores.get('away', '0')}",
+            fetched_at=time.time(),
+            period=int(status.get("period") or (2 if state == "finished" else 0)),
+        )
+
+    async def snapshot(self, fixture_id: str, league: str = "all") -> Snapshot:
+        validate_id(fixture_id)
+        if not re.fullmatch(r"[a-z0-9_.-]{1,40}", league):
+            raise ValueError("联赛标识格式不正确")
+        # site.api was fresher in live sampling; site.web is a secondary ESPN route.
+        paths = [
+            f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/summary?event={fixture_id}",
+            f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{league}/summary?event={fixture_id}&contentorigin=espn&lang=en&region=us",
+        ]
+        for index, url in enumerate(paths):
+            try:
+                return self.parse(await self.client.get(url, ttl=5), fixture_id, league)
+            except (SourceError, KeyError, TypeError, ValueError):
+                if index:
+                    raise SourceError("Both ESPN detail routes are unavailable") from None
+        raise SourceError("ESPN detail is unavailable")
+
+
+class Dongqiudi:
+    def __init__(self, client: JsonClient):
+        self.client = client
+
+    async def fixtures(self, day: date) -> list[Fixture]:
+        query = urlencode({"p": f"/zhanbao/saicheng/{day.isoformat()}"})
+        data = await self.client.get(f"https://m.dongqiudi.com/_zb/api/page?{query}", ttl=60)
+        output = []
+        for group in data.get("groups") or []:
+            for item in group.get("m") or []:
+                if not item.get("id"):
+                    continue
+                output.append(
+                    Fixture(
+                        id=validate_id(str(item["id"])),
+                        source="dqd",
+                        home=item.get("a", ""),
+                        away=item.get("b", ""),
+                        kickoff=parse_timestamp(item.get("iso")) or 0,
+                        league=str(group.get("cid", "")),
+                        url=f"https://m.dongqiudi.com/matchDetail/{item['id']}/situation",
+                    )
+                )
+        return output
+
+    async def match_fixture(self, fixture: Fixture, custom=None) -> str:
+        if not fixture.kickoff:
+            return ""
+        candidates = await self.fixtures(datetime.fromtimestamp(fixture.kickoff, CHINA).date())
+        matched = [
+            item
+            for item in candidates
+            if abs(item.kickoff - fixture.kickoff) < 1200
+            and normalize_team(item.home, custom) == normalize_team(fixture.home, custom)
+            and normalize_team(item.away, custom) == normalize_team(fixture.away, custom)
+        ]
+        return matched[0].id if len(matched) == 1 else ""
+
+    async def report(self, article_id: str) -> list[tuple[int, str]]:
+        validate_id(article_id)
+        data = await self.client.get(
+            f"https://api.dongqiudi.com/v2/article/detail/{article_id}?check_status=1&platform=iphone",
+            ttl=20,
+        )
+        article = data.get("data") or {}
+        if data.get("code") != 0 or str(article.get("article_id")) != article_id:
+            raise SourceError("Dongqiudi report is unavailable")
+        # Do not compare response ETags/d/visit_total: they change without edits.
+        return ReportParser().minute_paragraphs(str(article.get("body") or ""))
+
+    async def snapshot(self, fixture_id: str, *, with_report: bool = True) -> Snapshot:
+        validate_id(fixture_id)
+        payload = await self.client.get(
+            f"https://api.dongqiudi.com/mobile/match/situation/{fixture_id}", ttl=5
+        )
+        match = payload.get("match") or {}
+        if not match.get("team_A") or not match.get("team_B"):
+            raise SourceError("Dongqiudi fixture is missing participants")
+        teams = [match["team_A"], match["team_B"]]
+        fixture = Fixture(
+            id=fixture_id,
+            source="dqd",
+            home=teams[0].get("name", ""),
+            away=teams[1].get("name", ""),
+            kickoff=parse_timestamp(str(match.get("start_play", "")).replace(" ", "T") + "+00:00")
+            or 0,
+            url=f"https://m.dongqiudi.com/matchDetail/{fixture_id}/situation",
+        )
+        minute = int(match.get("minute") or 0) + int(match.get("minute_extra") or 0)
+        period = match.get("period", "")
+        state = {"Playing": "live", "Played": "finished", "Fixture": "pre"}.get(
+            match.get("status"), "paused"
+        )
+        if period == "HT":
+            state = "halftime"
+        article_id = str((match.get("live") or {}).get("match_article_id") or "")
+        if article_id == "0":
+            article_id = ""
+        paragraphs = []
+        if article_id and with_report:
+            try:
+                paragraphs = await self.report(article_id)
+            except SourceError:
+                pass
+        incidents = []
+        report_keys = set()
+        for event_minute, paragraph in paragraphs:
+            kind = event_kind(paragraph)
+            if not kind:
+                continue
+            score_match = re.search(r"(?<!\d)(\d+)\s*[-比:]\s*(\d+)(?!\d)", paragraph)
+            report_key = f"report:{event_minute}:{kind}:{score_match[0] if score_match else ''}"
+            if report_key in report_keys:
+                continue
+            report_keys.add(report_key)
+            incidents.append(
+                Incident(
+                    id=report_key,
+                    source="dqd",
+                    kind=kind,
+                    minute=event_minute,
+                    text=paragraph[:1200],
+                    # Editorial score order can follow either team's perspective.
+                    # Canonical home-away scores are attached by the engine.
+                    score="",
+                )
+            )
+        # Even without an editorial report, cumulative red-card counts can change.
+        statistics = (payload.get("info") or {}).get("statistics") or {}
+        red_stat = next(
+            (item for item in statistics.get("list", []) if item.get("type") == "红牌"), {}
+        )
+        has_reported_red = any(item.kind == "red_card" for item in incidents)
+        for side, field_name in [("home", "team_A"), ("away", "team_B")]:
+            if has_reported_red:
+                break
+            count = int((red_stat.get(field_name) or {}).get("value") or 0)
+            for number in range(1, min(count, 10) + 1):
+                incidents.append(
+                    Incident(
+                        id=f"red_count:{side}:{number}",
+                        source="dqd",
+                        kind="red_card",
+                        minute=minute,
+                        text=f"{'主队' if side == 'home' else '客队'}累计红牌数更新为{number}张；具体球员与判罚过程尚待确认。",
+                        side=side,
+                    )
+                )
+        return Snapshot(
+            fixture=fixture,
+            state=state,
+            minute=minute,
+            incidents=incidents,
+            score=f"{teams[0].get('score') or teams[0].get('fs') or '0'}-{teams[1].get('score') or teams[1].get('fs') or '0'}",
+            article_id=article_id,
+            report=paragraphs,
+            fetched_at=time.time(),
+            period={"1H": 1, "HT": 1, "2H": 2, "FT": 2, "ET1": 3, "ET2": 4}.get(period, 0),
+        )
+
+
+class Sources:
+    def __init__(self, client: JsonClient, leagues=None, aliases=None):
+        self.client = client
+        self.espn = ESPN(client, leagues)
+        self.dqd = Dongqiudi(client)
+        self.aliases = aliases or {}
+
+    async def search(self, query: str, day: date, source: str = "espn") -> list[Fixture]:
+        provider = self.dqd if source == "dqd" else self.espn
+        fixtures = await provider.fixtures(day)
+        return [
+            item
+            for item in fixtures
+            if not query or matches_query(item.home, item.away, query, self.aliases)
+        ]
+
+    async def snapshot(self, fixture: Fixture, dqd_id: str = "") -> Snapshot:
+        if fixture.source == "dqd":
+            return await self.dqd.snapshot(fixture.id)
+        try:
+            return await self.espn.snapshot(fixture.id, fixture.league)
+        except SourceError:
+            if dqd_id:
+                return await self.dqd.snapshot(dqd_id)
+            raise
+
+    async def evidence(self, snapshot: Snapshot, events: list[Incident], dqd_id: str) -> list[str]:
+        """Return only nearby event paragraphs, never the report's final-score intro."""
+        paragraphs = snapshot.report
+        if dqd_id and not paragraphs:
+            try:
+                alternate = await self.dqd.snapshot(dqd_id)
+                paragraphs = alternate.report
+            except SourceError:
+                return []
+        target_minutes = {event.minute for event in events}
+        return [text for minute, text in paragraphs if minute in target_minutes][:8]

@@ -1,0 +1,64 @@
+# MatchMate for AstrBot
+
+Watch an explicitly selected football match with your AstrBot companion. MatchMate polls public ESPN match events, uses Dongqiudi as a Chinese-report fallback, and responds with the current chat's persona after a configurable event-relative delay.
+
+[中文说明](README.md)
+
+## Features
+
+- Explicit per-chat subscriptions; no automatic subscription to every match.
+- Goals, red cards, penalties and VAR updates, with a mid-match baseline to skip old incidents.
+- Default 90-second polling and a target of 120 seconds **after the event**, not after discovery.
+- No model calls while polling. Optional AI reactions use the existing chat provider, persona and recent context. Plain-text mode makes no model calls at all.
+- Halftime polling pause, final queue draining, persistent state, cancellation and bounded delivery retries.
+- ESPN-first data adapters, with a fixture-to-report mapping for Dongqiudi. No paid sports API or upstream API key is required by the current implementation.
+
+## Install
+
+Requires **AstrBot 4.29.x / Python 3.12+**. In AstrBot's plugin manager, install from:
+
+```text
+https://github.com/TzNzM/astrbot_plugin_matchmate
+```
+
+Alternatively upload the release ZIP. Dependencies are declared in `requirements.txt`. Use `/matchmate help` or `/看球 帮助` after installation. Command help and chat-facing defaults are in Chinese.
+
+## Usage
+
+```text
+/matchmate search Arsenal tomorrow
+/matchmate start espn:EVENT_ID
+/matchmate status
+/matchmate stop EVENT_ID
+/matchmate stop all
+```
+
+Replace `EVENT_ID` with an ID returned by search. Dates use Asia/Shanghai (UTC+8); explicit `YYYY-MM-DD` dates are supported. Natural-language requests also work with a tool-capable model. A user can stop only subscriptions they started in the same chat.
+
+For Dongqiudi, use `dqd:MATCH_ID`. Automatic fallback matching requires compatible home/away team aliases and kickoff times. Extend `team_aliases` in plugin settings as `canonicalenglishname=Chinese alias|Other name` when needed.
+
+## Costs and limitations
+
+The plugin and its current sports data routes are free to access; the configured LLM provider may charge for AI responses. Set `ai_reply=false` for factual notifications without any LLM use.
+
+These are internal website endpoints, not a contracted data feed. Coverage, latency, availability and access rules may change. Event-relative timing is best effort; missing timestamps require minute-level estimates. Some fixtures have no Dongqiudi editorial report. Platform adapters must support proactive messages.
+
+State is stored in `data/plugin_data/astrbot_plugin_matchmate/state.json`, outside the installed plugin. Successful-send/commit crashes can cause a duplicate; delivery is not strictly exactly-once. Stale queued notifications are dropped after ten minutes. See the Chinese README for complete configuration and behavior details.
+
+## Develop
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m ruff check .
+python -m ruff format --check .
+python -m pytest -q
+python tools/package.py
+```
+
+The test suite uses synthetic data and never contacts the upstream services or an LLM. The optional `tools/smoke.py` performs a read-only source check. Provider adapters and the scheduler can be tested without AstrBot.
+
+## Attribution and license
+
+Integration structure follows the [AstrBot developer documentation](https://docs.astrbot.app/dev/star/plugin-new.html) and its [recommended template](https://github.com/Soulter/helloworld). Business logic is independently implemented. ESPN and Dongqiudi own their respective data; this project is not affiliated with them and does not bundle their reports or media.
+
+Copyright 2026 TzNzM. Licensed under [GNU AGPL-3.0-only](LICENSE).

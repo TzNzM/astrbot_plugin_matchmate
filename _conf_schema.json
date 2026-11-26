@@ -1,0 +1,10 @@
+{
+  "poll_seconds": {"description": "比赛进行时的检查间隔（秒）", "type": "int", "default": 90, "hint": "建议90或120；普通HTTP请求，不调用模型。实际限制30～300秒。"},
+  "delay_seconds": {"description": "事件发生后的目标延迟（秒）", "type": "int", "default": 120, "hint": "限制90～120秒。已超过目标时间时直接处理；只有比赛分钟的数据只能近似估算。"},
+  "halftime_pause_seconds": {"description": "中场暂停常规检查的时长（秒）", "type": "int", "default": 780, "hint": "默认13分钟后恢复检查，以免错过下半场；已排队的上半场事件仍按时处理。"},
+  "event_types": {"description": "关注事件", "type": "list", "default": ["goal", "red_card", "penalty", "var"], "hint": "goal进球、red_card红牌、penalty点球、var改判。"},
+  "ai_reply": {"description": "使用当前会话模型参与聊天", "type": "bool", "default": true, "hint": "仅有新事件需要发送时调用；关闭后发送事实文字，完全不调用模型。"},
+  "dqd_fallback": {"description": "为ESPN比赛自动匹配懂球帝备用", "type": "bool", "default": true, "hint": "按开球时间和主客队别名匹配；无法唯一匹配时不绑定，可手动补充。"},
+  "team_aliases": {"description": "额外球队别名", "type": "list", "default": [], "hint": "每项格式：规范英文名=中文别名|其他英文名。例如 sabahfk=沙巴巴库|萨巴赫。用于搜索和两数据源之间的比赛匹配。"},
+  "allowed_sessions": {"description": "允许观赛的会话（留空不限制）", "type": "list", "default": [], "hint": "填写AstrBot统一会话ID；每个聊天最多3场，总共最多30个订阅。"}
+}
