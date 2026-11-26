@@ -1,6 +1,7 @@
 """Create a deterministic, installable ZIP containing only runtime files."""
 
 import pathlib
+import re
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -17,7 +18,11 @@ FILES = [
 
 
 def build(destination=None):
-    target = destination or ROOT / "dist" / "astrbot_plugin_matchmate-v0.1.0.zip"
+    metadata = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
+    version = re.search(r"(?m)^version:\s*([\w.+-]+)\s*$", metadata)
+    if not version:
+        raise ValueError("metadata.yaml does not declare a package version")
+    target = destination or ROOT / "dist" / f"astrbot_plugin_matchmate-v{version[1]}.zip"
     target = pathlib.Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     paths = [ROOT / item for item in FILES] + sorted((ROOT / "matchmate").glob("*.py"))

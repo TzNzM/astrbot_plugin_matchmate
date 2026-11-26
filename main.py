@@ -5,16 +5,27 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 
+from .matchmate.chat import (
+    TOOL_NAMES,
+    VERSION,
+    confirms_selection,
+    query_parts,
+    relevant_message,
+    runtime_hint,
+    watch_intent,
+)
 from .matchmate.engine import WatchEngine
 from .matchmate.http import JsonClient, SourceError
-from .matchmate.models import Incident, Watch
+from .matchmate.models import Fixture, Incident, Watch
 from .matchmate.providers import CHINA, Sources, validate_id
 from .matchmate.storage import StateStore
 
@@ -22,20 +33,21 @@ HELP = """⚽ 看球搭子 MatchMate
 /看球 搜索 曼联 今天
 /看球 搜索 阿森纳 切尔西 2026-11-28
 /看球 搜索 中国U17 今天 dqd
-/看球 开始 espn:比赛ID
-/看球 开始 dqd:比赛ID
-/看球 绑定 ESPN比赛ID 懂球帝比赛ID
+/看球 开始 中国U17 今天
+/看球 开始 阿森纳 切尔西 明天
 /看球 状态
-/看球 停止 比赛ID（或 全部）
+/看球 停止 全部
+/看球 诊断
 
-也可以说“陪我看今晚的阿森纳比赛”，让模型调用观赛工具。
+也可以直接说“陪我看今晚的中国U17比赛”，模型会调用工具自动查找并开启。
+无需自己找比赛数字ID；ESPN没有匹配场次时自动查懂球帝。多场候选会先确认两队。
 仅跟踪主动开启的场次；中途加入不补报旧事件。
 默认每90秒检查，目标为事件发生后120秒参与聊天；中场暂停常规轮询。
 数据源无需购买API。可在插件配置中关闭AI回复，改用纯文字事件通知。"""
 
 
 @register(
-    "astrbot_plugin_matchmate", "TzNzM", "指定场次的足球观赛搭子，ESPN主用、懂球帝备用", "0.1.0"
+    "astrbot_plugin_matchmate", "TzNzM", "指定场次的足球观赛搭子，ESPN主用、懂球帝备用", VERSION
 )
 class MatchMatePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -53,6 +65,8 @@ class MatchMatePlugin(Star):
         self.engine: WatchEngine | None = None
         self.worker: asyncio.Task | None = None
         self._history: dict[tuple[str, str], tuple[str, str]] = {}
+        self._candidates: dict[tuple[str, str], tuple[float, set[str]]] = {}
+        self._visible_tools: dict[str, list[str]] = {}
 
     async def initialize(self):
         data_dir = StarTools.get_data_dir("astrbot_plugin_matchmate")
@@ -72,7 +86,11 @@ class MatchMatePlugin(Star):
             }
             self.engine.store.save(self.engine.watches)
         self.worker = asyncio.create_task(self.engine.run(), name="matchmate-polling")
-        logger.info("MatchMate initialized with %s saved subscriptions", len(self.engine.watches))
+        logger.info(
+            "MatchMate %s initialized with %s saved subscriptions",
+            VERSION,
+            len(self.engine.watches),
+        )
 
     async def terminate(self):
         if self.worker:
@@ -147,44 +165,177 @@ class MatchMatePlugin(Star):
             dqd_id=dqd_id,
         )
         binding = (
-            f"懂球帝备用已绑定：{watch.dqd_id}"
+            "已自动关联懂球帝备用战报"
             if watch.dqd_id
             else (
-                "可用 /看球 绑定 为这场比赛手动指定懂球帝备用"
+                "暂未匹配到懂球帝备用，本场先使用ESPN；无需你寻找数字ID"
                 if source == "espn"
                 else "本场使用懂球帝"
             )
         )
-        return f"已开始一起看：{watch.fixture.title}\n比赛：{source}:{fixture_id}\n每{engine.poll_seconds}秒检查，目标为事件发生后{watch.delay}秒交流。\n{binding}\n已存在的事件不会补报；发送 /看球 停止 {fixture_id} 可退出。"
+        logger.info("MatchMate watch started: %s:%s", source, fixture_id)
+        return f"后台观赛已开启：{watch.fixture.title}\n每{engine.poll_seconds}秒检查，目标为事件发生后{watch.delay}秒交流。\n{binding}\n无需再逐条通知我进球；已有事件不会补报。发送 /看球 停止 全部 可退出你在当前聊天开启的观赛。"
 
-    async def _search(self, event: AstrMessageEvent, query: str, day: str, source: str) -> str:
+    def _known_candidates(self, event: AstrMessageEvent) -> set[str]:
+        saved_at, refs = self._candidates.get(
+            (event.unified_msg_origin, event.get_sender_id()), (0, set())
+        )
+        return refs if time.monotonic() - saved_at < 1800 else set()
+
+    async def _fixtures(
+        self, event: AstrMessageEvent, query: str, day: str, source: str
+    ) -> list[Fixture]:
         self._check_session(event)
-        if source not in {"espn", "dqd"}:
-            raise ValueError("数据源仅支持 espn 或 dqd")
+        if source not in {"auto", "espn", "dqd"}:
+            raise ValueError("数据源仅支持 auto、espn 或 dqd")
         fixtures = await self.sources.search(query, self._day(day), source)
-        if not fixtures:
-            return "该日期未找到匹配比赛。可缩短球队名称，或改用 dqd 搜索；不同来源的比赛ID不通用。"
-        lines = []
-        for fixture in fixtures[:15]:
-            kickoff = (
-                datetime.fromtimestamp(fixture.kickoff, CHINA).strftime("%m-%d %H:%M")
-                if fixture.kickoff
-                else "时间待定"
-            )
-            lines.append(f"{kickoff}  {fixture.title}\n  /看球 开始 {source}:{fixture.id}")
-        return "北京时间\n" + "\n".join(lines)
+        if len(self._candidates) >= 60:
+            self._candidates.pop(next(iter(self._candidates)))
+        self._candidates[(event.unified_msg_origin, event.get_sender_id())] = (
+            time.monotonic(),
+            {f"{item.source}:{item.id}" for item in fixtures[:30]},
+        )
+        return fixtures
 
-    def _status(self, event: AstrMessageEvent) -> str:
+    @staticmethod
+    def _fixture_rows(fixtures: list[Fixture]) -> list[dict[str, str]]:
+        return [
+            {
+                "match_ref": f"{item.source}:{item.id}",
+                "home": item.home,
+                "away": item.away,
+                "kickoff_china": datetime.fromtimestamp(item.kickoff, CHINA).strftime(
+                    "%Y-%m-%d %H:%M"
+                )
+                if item.kickoff
+                else "时间待定",
+            }
+            for item in fixtures[:15]
+        ]
+
+    async def _search(
+        self, event: AstrMessageEvent, query: str, day: str, source: str, *, for_model: bool = False
+    ) -> str:
+        fixtures = await self._fixtures(event, query, day, source)
+        if not fixtures:
+            return "该日期未找到匹配比赛。auto模式已尝试ESPN和懂球帝；请确认具体球队、年龄组或日期，无需查数字ID。"
+        rows = self._fixture_rows(fixtures)
+        if for_model:
+            return json.dumps(
+                {
+                    "matches": rows,
+                    "instruction": "match_ref仅供工具内部使用；用户明确要求陪看时自行调用football_watch_match，不要让用户找ID。多个候选先确认球队。",
+                },
+                ensure_ascii=False,
+            )
+        lines = [f"{row['kickoff_china']}  {row['home']} vs {row['away']}" for row in rows]
+        return (
+            "北京时间\n"
+            + "\n".join(lines)
+            + "\n用 /看球 开始 球队名 日期 开启，或直接告诉我想一起看哪场；无需数字ID。"
+        )
+
+    async def _start_query(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+        day: str,
+        source: str,
+        *,
+        require_known: bool = False,
+    ) -> str:
+        if not query.strip():
+            raise ValueError("请告诉我要一起看的球队或年龄组，例如中国U17；无需数字ID")
+        previous = self._known_candidates(event)
+        fixtures = await self._fixtures(event, query, day, source)
+        fixtures = [
+            item for item in fixtures if not item.kickoff or item.kickoff >= time.time() - 6 * 3600
+        ]
+        if not fixtures:
+            return "尚未开启后台观赛：该日期没有找到近期匹配场次。请确认球队/年龄组和日期；auto模式已查ESPN与懂球帝，无需数字ID。"
+        if len(fixtures) != 1:
+            lines = [
+                f"{row['kickoff_china']}  {row['home']} vs {row['away']}"
+                for row in self._fixture_rows(fixtures)
+            ]
+            return (
+                "尚未开启后台观赛，找到多个候选。请确认是哪两队，不能擅自选择；无需数字ID：\n"
+                + "\n".join(lines)
+            )
+        fixture = fixtures[0]
+        reference = f"{fixture.source}:{fixture.id}"
+        if require_known and reference not in previous:
+            return "尚未开启后台观赛：这不是刚才已查到并确认的候选，请先明确要一起看哪场比赛。"
+        return await self._start(event, reference)
+
+    async def _diagnose(self, event: AstrMessageEvent) -> str:
+        engine = self._check_session(event)
+        manager = self.context.get_llm_tool_manager()
+        registered = [
+            name for name in TOOL_NAMES if (tool := manager.get_func(name)) and tool.active
+        ]
+        observed = self._visible_tools.get(event.unified_msg_origin)
+        visibility = (
+            "尚未观察本聊天的模型请求；可以发一句‘陪我看今晚的中国U17比赛’再检查。"
+            if observed is None
+            else f"最近一轮模型请求实际提供了 {len(observed)} 个看球工具：{', '.join(observed) or '无'}。"
+        )
+        count = sum(watch.session == event.unified_msg_origin for watch in engine.watches.values())
+        return f"看球搭子 {VERSION} 已加载\n已启用注册工具：{len(registered)}/4\n{visibility}\n当前聊天后台观赛：{count}场。\n若模型看不到工具，请检查当前角色的工具选择和聊天模型的工具调用支持；也可直接用 /看球 开始 球队名 今天。"
+
+    @filter.on_llm_request()
+    async def inform_runtime(self, event: AstrMessageEvent, req: ProviderRequest):
+        allowed = self.config.get("allowed_sessions", [])
+        if not self.engine or (allowed and event.unified_msg_origin not in allowed):
+            return
+        watches = [
+            watch
+            for watch in self.engine.watches.values()
+            if watch.session == event.unified_msg_origin
+        ]
+        if not watches and not relevant_message(event.message_str):
+            return
+        available = set(req.func_tool.names()) if req.func_tool else set()
+        visible = [name for name in TOOL_NAMES if name in available]
+        if len(self._visible_tools) >= 60:
+            self._visible_tools.pop(next(iter(self._visible_tools)))
+        self._visible_tools[event.unified_msg_origin] = visible
+        status = (
+            "当前聊天没有已开启的后台观赛。"
+            if not watches
+            else "当前聊天已开启的后台观赛：" + "；".join(watch.fixture.title for watch in watches)
+        )
+        req.system_prompt = (req.system_prompt or "") + runtime_hint(visible, status)
+
+    def _status(self, event: AstrMessageEvent, *, for_model: bool = False) -> str:
         engine = self._check_session(event)
         watches = [
             watch for watch in engine.watches.values() if watch.session == event.unified_msg_origin
         ]
         if not watches:
-            return "当前聊天没有观赛订阅。用 /看球 搜索 查找比赛，然后选择开始。"
+            return "当前聊天没有观赛订阅。直接说想一起看的球队，或用 /看球 开始 球队名 今天，无需数字ID。"
+        if for_model:
+            return json.dumps(
+                {
+                    "watches": [
+                        {
+                            "match_ref": f"{watch.fixture.source}:{watch.fixture.id}",
+                            "match": watch.fixture.title,
+                            "can_stop": watch.owner == event.get_sender_id(),
+                            "minute": watch.last_minute,
+                            "pending": len(watch.pending),
+                        }
+                        for watch in watches
+                    ],
+                    "instruction": "订阅已真实开启；match_ref仅供工具内部选择，正常回复不用展示数字ID。",
+                },
+                ensure_ascii=False,
+            )
         return "\n".join(
-            f"{watch.fixture.title} [{watch.fixture.source}:{watch.fixture.id}]\n"
+            f"{watch.fixture.title}\n"
             f"已读到{watch.last_minute}分钟，待处理{len(watch.pending)}条；"
-            f"备用：{watch.dqd_id or '未绑定'}；连续读取失败：{watch.failures}"
+            f"来源：{'ESPN' if watch.fixture.source == 'espn' else '懂球帝'}；"
+            f"备用：{'已关联' if watch.dqd_id else '无'}；连续读取失败：{watch.failures}"
             for watch in watches
         )
 
@@ -199,23 +350,15 @@ class MatchMatePlugin(Star):
             if action in {"帮助", "help"}:
                 answer = HELP
             elif action in {"搜索", "search"}:
-                rest = parts[1:]
-                source = "dqd" if "dqd" in rest else "espn"
-                day = next(
-                    (
-                        value
-                        for value in rest
-                        if re.fullmatch(
-                            r"\d{4}-\d{2}-\d{2}|今天|今晚|明天|明晚|昨天|today|tomorrow|yesterday",
-                            value,
-                        )
-                    ),
-                    "今天",
-                )
-                query = " ".join(value for value in rest if value not in {source, day})
+                query, day, source = query_parts(" ".join(parts[1:]))
                 answer = await self._search(event, query, day, source)
-            elif action in {"开始", "start"} and len(parts) == 2:
-                answer = await self._start(event, parts[1])
+            elif action in {"开始", "start"} and len(parts) >= 2:
+                reference = parts[1]
+                if len(parts) == 2 and re.match(r"^(?:\d+$|espn:|dqd:|https?://)", reference):
+                    answer = await self._start(event, reference)
+                else:
+                    query, day, source = query_parts(" ".join(parts[1:]))
+                    answer = await self._start_query(event, query, day, source)
             elif action in {"停止", "stop"}:
                 fixture_id = parts[1] if len(parts) > 1 else "all"
                 fixture_id = "all" if fixture_id in {"全部", "all"} else fixture_id.split(":")[-1]
@@ -225,6 +368,8 @@ class MatchMatePlugin(Star):
                 answer = f"已停止你开启的 {count} 场比赛跟踪。"
             elif action in {"状态", "status"}:
                 answer = self._status(event)
+            elif action in {"诊断", "diagnose"}:
+                answer = await self._diagnose(event)
             elif action == "绑定" and len(parts) == 3:
                 watch = next(
                     (
@@ -269,35 +414,51 @@ class MatchMatePlugin(Star):
 
     @filter.llm_tool(name="football_find_matches")
     async def find_matches(
-        self, event: AstrMessageEvent, query: str, day: str = "今天", source: str = "espn"
+        self, event: AstrMessageEvent, query: str, day: str = "今天", source: str = "auto"
     ) -> str:
-        """查找足球比赛，仅查询，不开启跟踪。球队中文名可用常见别名；多个球队用空格分隔。
+        """自动查询足球场次与内部ID，仅查询，不开启。ESPN没找到时自动查懂球帝。不得要求用户查数字ID。
 
         Args:
-            query(string): 球队关键词，例如阿森纳、曼联 葡体。
+            query(string): 球队或年龄组，例如中国U17、U17、阿森纳、曼联 葡体。
             day(string): 北京时间日期，今天、明天或YYYY-MM-DD。
-            source(string): espn为主用，dqd为懂球帝备用。
+            source(string): auto自动先ESPN再懂球帝，也支持指定espn或dqd。
         """
         try:
-            return await self._search(event, query, day, source)
+            return await self._search(event, query, day, source, for_model=True)
         except (ValueError, SourceError) as exc:
             return str(exc)
 
     @filter.llm_tool(name="football_watch_match")
-    async def watch_match(self, event: AstrMessageEvent, match_ref: str) -> str:
-        """仅在用户明确要求陪看、跟踪或提醒某场比赛时开启观赛；先查到唯一场次，禁止擅自订阅其他比赛。
+    async def watch_match(
+        self,
+        event: AstrMessageEvent,
+        match_ref: str = "",
+        query: str = "",
+        day: str = "今天",
+        source: str = "auto",
+    ) -> str:
+        """用户要求陪看、跟踪、进球提醒时必须调用，以实际开启后台。直接提供球队query和日期即可，插件自动查ESPN/懂球帝并取得ID；多候选先确认。成功前不可只口头答应。无需用户提供数字ID。
 
         Args:
-            match_ref(string): football_find_matches返回的espn:数字ID或dqd:数字ID，也接受受支持的比赛链接。
+            match_ref(string): 可选，已查询得到的内部比赛引用或比赛链接；不知道时留空，使用query。
+            query(string): 要一起看的球队/年龄组，如中国U17、U17、阿森纳 切尔西；不要整句闲聊。
+            day(string): 北京时间日期，今天、今晚、明天或YYYY-MM-DD。
+            source(string): 默认auto，先ESPN、找不到自动懂球帝；可指定espn或dqd。
         """
-        if not re.search(
-            r"陪|一起|关注|订阅|提醒|跟踪|看球|看.{0,30}比赛|watch|follow|subscribe",
-            event.message_str,
-            re.I,
-        ):
+        explicit = watch_intent(event.message_str)
+        if not explicit and not confirms_selection(event.message_str):
             return "用户本条消息没有明确的观赛订阅意图；请先请用户指定要一起看的比赛。"
         try:
-            return await self._start(event, match_ref)
+            if match_ref and re.match(r"^(?:\d+$|espn:|dqd:|https?://)", match_ref):
+                parsed_source, fixture_id, _ = self._reference(match_ref)
+                if not explicit and f"{parsed_source}:{fixture_id}" not in self._known_candidates(
+                    event
+                ):
+                    return "尚未开启后台观赛：请先查到具体候选，再让用户确认要一起看哪场。"
+                return await self._start(event, match_ref)
+            return await self._start_query(
+                event, query or match_ref, day, source, require_known=not explicit
+            )
         except (ValueError, SourceError) as exc:
             return str(exc)
 
@@ -324,7 +485,7 @@ class MatchMatePlugin(Star):
 
         Args:
         """
-        return self._status(event)
+        return self._status(event, for_model=True)
 
     async def _render(self, watch: Watch, events: list[Incident], evidence: list[str]) -> str:
         facts = [

@@ -1,10 +1,11 @@
 name: astrbot_plugin_matchmate
 display_name: 看球搭子 MatchMate
-short_desc: 只陪看你指定的足球比赛，重大事件延迟交流，免费数据源。
+short_desc: 说球队就能开启观赛，无需比赛ID；ESPN主用、懂球帝备用。
 desc: >-
-  ESPN 实时事件主用、懂球帝战报备用。主动指定观赛场次后，普通程序定时检查进球、红牌、点球与 VAR，
+  直接说球队与日期，自动查询 ESPN/懂球帝场次和比赛ID；多候选先确认。ESPN 实时事件主用、懂球帝战报备用。
+  主动指定观赛场次后，普通程序定时检查进球、红牌、点球与 VAR，
   按事件发生时间延迟 90～120 秒后调用当前会话模型与人设参与聊天；支持中场暂停、取消订阅、持久化去重与纯文字通知。
-version: 0.1.0
+version: 0.1.1
 author: TzNzM
 repo: https://github.com/TzNzM/astrbot_plugin_matchmate
 astrbot_version: ">=4.29.0,<5"

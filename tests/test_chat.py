@@ -1,0 +1,203 @@
+"""Exercise the chat workflow with an AstrBot adapter stub, without an LLM."""
+
+import importlib.util
+import logging
+import sys
+import time
+from datetime import date
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from matchmate.chat import (
+    TOOL_NAMES,
+    confirms_selection,
+    query_parts,
+    relevant_message,
+    watch_intent,
+)
+from matchmate.http import SourceError
+from matchmate.models import Fixture
+from matchmate.providers import Sources
+
+
+@pytest.fixture
+def plugin(monkeypatch):
+    def decorator(*args, **kwargs):
+        return lambda value: value
+
+    class Star:
+        def __init__(self, context):
+            self.context = context
+
+    modules = {
+        name: ModuleType(name)
+        for name in (
+            "astrbot",
+            "astrbot.api",
+            "astrbot.api.event",
+            "astrbot.api.provider",
+            "astrbot.api.star",
+        )
+    }
+    modules["astrbot.api"].AstrBotConfig = dict
+    modules["astrbot.api"].logger = logging.getLogger("matchmate-test")
+    modules["astrbot.api.event"].AstrMessageEvent = object
+    modules["astrbot.api.event"].MessageChain = object
+    modules["astrbot.api.event"].filter = SimpleNamespace(
+        command=decorator, llm_tool=decorator, on_llm_request=decorator
+    )
+    modules["astrbot.api.provider"].ProviderRequest = object
+    modules["astrbot.api.star"].Context = object
+    modules["astrbot.api.star"].Star = Star
+    modules["astrbot.api.star"].StarTools = object
+    modules["astrbot.api.star"].register = decorator
+    root = Path(__file__).resolve().parents[1]
+    package = ModuleType("test_matchmate_plugin")
+    package.__path__ = [str(root)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location("test_matchmate_plugin.main", root / "main.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    instance = module.MatchMatePlugin(SimpleNamespace(), {})
+    instance.engine = SimpleNamespace(watches={})
+    instance.sources = SimpleNamespace(search=AsyncMock(return_value=[]))
+    instance._start = AsyncMock(return_value="后台观赛已开启")
+    return instance
+
+
+def event(text, *, owner="user1", session="chat1"):
+    return SimpleNamespace(
+        message_str=text,
+        unified_msg_origin=session,
+        get_sender_id=lambda: owner,
+        plain_result=lambda value: value,
+    )
+
+
+def fixture(fixture_id="123", home="中国U17", away="法国U17", source="dqd"):
+    return Fixture(fixture_id, source, home, away, time.time() + 3600)
+
+
+async def test_watch_by_team_name_resolves_id_internally(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    answer = await plugin.watch_match(event("陪我看今晚的中国U17比赛"), query="中国U17", day="今晚")
+    assert "已开启" in answer
+    plugin._start.assert_awaited_once()
+    assert plugin._start.await_args.args[1] == "dqd:123"
+    assert plugin.sources.search.await_args.args[2] == "auto"
+
+
+async def test_multiple_candidates_never_start_a_guessed_match(plugin):
+    plugin.sources.search.return_value = [fixture(), fixture("124", "巴西U17", "英格兰U17")]
+    answer = await plugin.watch_match(event("陪我看今晚的17比赛"), query="U17")
+    assert "尚未开启" in answer and "多个候选" in answer
+    assert "中国U17" in answer and "巴西U17" in answer
+    assert "dqd:123" not in answer
+    plugin._start.assert_not_awaited()
+
+
+async def test_regular_discussion_and_explicit_optout_do_not_subscribe(plugin):
+    for text in ["中国U17今天踢得怎么样", "不用陪我看比赛", "别给我发进球提醒", "不要开启看球订阅"]:
+        await plugin.watch_match(event(text), query="中国U17")
+    plugin.sources.search.assert_not_awaited()
+    plugin._start.assert_not_awaited()
+
+
+async def test_confirmation_only_uses_recent_candidates_of_same_user_and_chat(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    await plugin.find_matches(event("今晚中国U17有比赛吗"), "中国U17")
+    answer = await plugin.watch_match(event("就这场"), match_ref="dqd:123")
+    assert "已开启" in answer
+    plugin._start.reset_mock()
+    for owner, session, ref in [
+        ("user2", "chat1", "dqd:123"),
+        ("user1", "chat2", "dqd:123"),
+        ("user1", "chat1", "dqd:999"),
+    ]:
+        await plugin.watch_match(event("就这场", owner=owner, session=session), match_ref=ref)
+    plugin._start.assert_not_awaited()
+
+
+async def test_expired_candidates_are_not_confirmation(plugin):
+    plugin._candidates[("chat1", "user1")] = (time.monotonic() - 1801, {"dqd:123"})
+    await plugin.watch_match(event("就这场"), match_ref="dqd:123")
+    plugin._start.assert_not_awaited()
+
+
+async def test_command_accepts_names_without_exposing_ids(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    answer = [item async for item in plugin.command(event("/看球 开始 中国U17 今天"))]
+    assert answer == ["后台观赛已开启"]
+    assert plugin._start.await_args.args[1] == "dqd:123"
+
+
+async def test_runtime_hint_reflects_actual_toolset_and_preserves_persona(plugin):
+    req = SimpleNamespace(
+        system_prompt="原有人设", func_tool=SimpleNamespace(names=lambda: list(TOOL_NAMES))
+    )
+    await plugin.inform_runtime(event("装了，陪我看今晚的17比赛"), req)
+    assert req.system_prompt.startswith("原有人设")
+    assert "当前聊天没有已开启" in req.system_prompt
+    assert "必须收到工具返回的成功结果" in req.system_prompt
+    assert req.func_tool.names() == list(TOOL_NAMES)
+
+
+async def test_disabled_tools_are_not_silently_added_or_claimed_available(plugin):
+    req = SimpleNamespace(system_prompt="人设", func_tool=None)
+    await plugin.inform_runtime(event("你装好看球工具了吗"), req)
+    assert "未提供 football_watch_match" in req.system_prompt
+    assert req.func_tool is None
+    assert "不要声称已开启" in req.system_prompt
+
+
+async def test_unrelated_chat_does_not_get_a_football_hint(plugin):
+    req = SimpleNamespace(system_prompt="原有人设", func_tool=None)
+    await plugin.inform_runtime(event("今晚吃什么"), req)
+    assert req.system_prompt == "原有人设"
+
+
+async def test_hook_reports_actual_subscriptions_in_this_chat_only(plugin):
+    plugin.engine.watches = {
+        "a": SimpleNamespace(session="chat1", fixture=fixture()),
+        "b": SimpleNamespace(session="chat2", fixture=fixture("234", "Other", "Team")),
+    }
+    req = SimpleNamespace(
+        system_prompt="", func_tool=SimpleNamespace(names=lambda: list(TOOL_NAMES))
+    )
+    await plugin.inform_runtime(event("现在呢"), req)
+    assert "中国U17" in req.system_prompt and "Other" not in req.system_prompt
+
+
+@pytest.mark.parametrize("primary", [[], SourceError("not available")])
+async def test_auto_search_falls_back_to_dqd(primary):
+    sources = Sources(None)
+    if isinstance(primary, Exception):
+        sources.espn.fixtures = AsyncMock(side_effect=primary)
+    else:
+        sources.espn.fixtures = AsyncMock(return_value=primary)
+    sources.dqd.fixtures = AsyncMock(return_value=[fixture()])
+    found = await sources.search("中国U17", date.today())
+    assert [item.id for item in found] == ["123"]
+    sources.dqd.fixtures.assert_awaited_once()
+
+
+async def test_auto_search_prefers_espn_when_it_covers_match():
+    sources = Sources(None)
+    sources.espn.fixtures = AsyncMock(return_value=[fixture(source="espn")])
+    sources.dqd.fixtures = AsyncMock()
+    assert (await sources.search("中国U17", date.today()))[0].source == "espn"
+    sources.dqd.fixtures.assert_not_awaited()
+
+
+def test_command_date_source_and_natural_language_guards():
+    assert query_parts("中国U17 明天 懂球帝") == ("中国U17", "明天", "dqd")
+    assert query_parts("Arsenal Chelsea 今天") == ("Arsenal Chelsea", "今天", "auto")
+    assert watch_intent("陪我看今晚的17比赛")
+    assert not watch_intent("不用陪我看今晚的17比赛")
+    assert confirms_selection("就这场")
+    assert relevant_message("陪我看中国U17")

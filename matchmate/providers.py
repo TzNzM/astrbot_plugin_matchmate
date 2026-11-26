@@ -397,7 +397,23 @@ class Sources:
         self.dqd = Dongqiudi(client)
         self.aliases = aliases or {}
 
-    async def search(self, query: str, day: date, source: str = "espn") -> list[Fixture]:
+    async def search(self, query: str, day: date, source: str = "auto") -> list[Fixture]:
+        if source not in {"auto", "espn", "dqd"}:
+            raise ValueError("数据源仅支持 auto、espn 或 dqd")
+        if source == "auto":
+            espn_error = False
+            try:
+                fixtures = await self.search(query, day, "espn")
+                if fixtures:
+                    return fixtures
+            except SourceError:
+                espn_error = True
+            try:
+                return await self.search(query, day, "dqd")
+            except SourceError:
+                if espn_error:
+                    raise SourceError("ESPN 与懂球帝赛程暂时均不可用，请稍后重试") from None
+                raise
         provider = self.dqd if source == "dqd" else self.espn
         fixtures = await provider.fixtures(day)
         return [

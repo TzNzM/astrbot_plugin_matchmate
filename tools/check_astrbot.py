@@ -7,27 +7,78 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 
 async def check(module):
-    plugin = module.MatchMatePlugin(SimpleNamespace(), {"ai_reply": False})
+    from astrbot.core.agent.tool import ToolSet
+    from astrbot.core.provider.entities import ProviderRequest
+    from astrbot.core.provider.register import llm_tools
+
+    plugin = module.MatchMatePlugin(
+        SimpleNamespace(get_llm_tool_manager=lambda: llm_tools), {"ai_reply": False}
+    )
     assert plugin._reference("espn:123")[0:2] == ("espn", "123")
     assert plugin._reference("https://m.dongqiudi.com/matchDetail/456/live")[0:2] == ("dqd", "456")
     await plugin.initialize()
     assert plugin.engine is not None
     assert not plugin.engine.watches
-    await plugin.terminate()
-    from astrbot.core.provider.register import llm_tools
-
     schemas = {}
     for tool in llm_tools.func_list:
         if tool.name.startswith("football_"):
             schemas[tool.name] = tool.parameters
     assert len(schemas) == 4, schemas
     assert "match_ref" in schemas["football_watch_match"]["properties"]
+    assert "query" in schemas["football_watch_match"]["properties"]
+    assert "day" in schemas["football_watch_match"]["properties"]
+    assert "match_ref" not in schemas["football_watch_match"].get("required", [])
     assert "query" in schemas["football_find_matches"]["properties"]
-    print(json.dumps({"registration": "ok", "lifecycle": "ok", "tools": sorted(schemas)}))
+    models = importlib.import_module(module.__package__ + ".matchmate.models")
+    fixture = models.Fixture("123", "dqd", "中国U17", "法国U17", time.time() + 3600)
+
+    class SyntheticSources:
+        def __init__(self):
+            self.dqd = self
+
+        async def search(self, query, day, source):
+            assert query == "中国U17" and source == "auto"
+            return [fixture]
+
+        async def snapshot(self, *args):
+            return models.Snapshot(fixture, "pre", 0, score="0-0")
+
+    try:
+        plugin.sources = plugin.engine.sources = SyntheticSources()
+        event = SimpleNamespace(
+            message_str="陪我看今晚的中国U17比赛",
+            unified_msg_origin="test:private:synthetic",
+            get_sender_id=lambda: "synthetic-owner",
+        )
+        answer = await plugin.watch_match(event, query="中国U17")
+        assert "已开启" in answer and len(plugin.engine.watches) == 1
+        request = ProviderRequest(
+            system_prompt="Original persona",
+            func_tool=ToolSet([tool for tool in llm_tools.func_list if tool.name in schemas]),
+        )
+        await plugin.inform_runtime(event, request)
+        assert request.system_prompt.startswith("Original persona")
+        assert "中国U17" in request.system_prompt and "本轮实际可用工具" in request.system_prompt
+        assert "4/4" in await plugin._diagnose(event)
+        plugin.engine.stop(event.unified_msg_origin, event.get_sender_id())
+        print(
+            json.dumps(
+                {
+                    "registration": "ok",
+                    "lifecycle": "ok",
+                    "name_based_watch": "ok",
+                    "request_hook": "ok",
+                    "tools": sorted(schemas),
+                }
+            )
+        )
+    finally:
+        await plugin.terminate()
 
 
 if __name__ == "__main__":

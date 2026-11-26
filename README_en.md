@@ -7,6 +7,7 @@ Watch an explicitly selected football match with your AstrBot companion. MatchMa
 ## Features
 
 - Explicit per-chat subscriptions; no automatic subscription to every match.
+- Start by team names and date without finding numeric IDs. Search automatically falls back to Dongqiudi when ESPN has no matching fixture; ambiguous matches require clarification.
 - Goals, red cards, penalties and VAR updates, with a mid-match baseline to skip old incidents.
 - Default 90-second polling and a target of 120 seconds **after the event**, not after discovery.
 - No model calls while polling. Optional AI reactions use the existing chat provider, persona and recent context. Plain-text mode makes no model calls at all.
@@ -27,15 +28,17 @@ Alternatively upload the release ZIP. Dependencies are declared in `requirements
 
 ```text
 /matchmate search Arsenal tomorrow
-/matchmate start espn:EVENT_ID
+/matchmate start Arsenal Chelsea tomorrow
 /matchmate status
-/matchmate stop EVENT_ID
 /matchmate stop all
+/matchmate diagnose
 ```
 
-Replace `EVENT_ID` with an ID returned by search. Dates use Asia/Shanghai (UTC+8); explicit `YYYY-MM-DD` dates are supported. Natural-language requests also work with a tool-capable model. A user can stop only subscriptions they started in the same chat.
+Dates use Asia/Shanghai (UTC+8); explicit `YYYY-MM-DD` dates are supported. With a tool-capable model, simply ask to watch a specific team or age group together. `football_watch_match` accepts `query`, `day` and an optional source (`auto` by default), resolves IDs internally and starts only a unique fixture. A user can stop only subscriptions they started in the same chat.
 
-For Dongqiudi, use `dqd:MATCH_ID`. Automatic fallback matching requires compatible home/away team aliases and kickoff times. Extend `team_aliases` in plugin settings as `canonicalenglishname=Chinese alias|Other name` when needed.
+Force Dongqiudi with `/matchmate start 中国U17 今天 dqd`. Advanced `espn:EVENT_ID` / `dqd:MATCH_ID` references and manual binding remain supported. Automatic cross-source binding requires compatible home/away team aliases and kickoff times. Extend `team_aliases` in plugin settings as `canonicalenglishname=Chinese alias|Other name` when needed.
+
+Relevant LLM requests receive a short runtime hint reflecting the actual exposed tools and active watches. A friendly agreement alone does not create a subscription: check status or use the direct start command. Diagnostics distinguish registered tools from tools actually provided to the latest related model request. Persona tool restrictions are respected, and no LLM call is needed for direct commands.
 
 ## Costs and limitations
 

@@ -61,6 +61,12 @@ def test_aliases():
     assert normalize_team("巴萨") == normalize_team("Barcelona")
     assert matches_query("Manchester United", "Sporting CP", "曼联 葡体")
     assert not matches_query("Manchester United", "Sporting CP", "阿森纳")
+    assert normalize_team("中国U17") == normalize_team("China PR U-17")
+    assert normalize_team("国少") == normalize_team("China U17")
+    assert matches_query("China U17", "France U17", "中国U17")
+    assert matches_query("中国U17", "法国U17", "17比赛")
+    assert not matches_query("China", "France", "中国U17")
+    assert not matches_query("China U20", "France U20", "中国U17")
 
 
 async def test_http_rejects_arbitrary_urls():

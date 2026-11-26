@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from matchmate import __version__
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -30,7 +32,7 @@ def test_installable_package_only_contains_runtime_files(tmp_path):
         metadata = yaml.safe_load(archive.read("metadata.yaml"))
         assert metadata["name"] == "astrbot_plugin_matchmate"
         assert metadata["repo"] == "https://github.com/TzNzM/astrbot_plugin_matchmate"
-        assert metadata["version"] == "0.1.0"
+        assert metadata["version"] == __version__
         assert len(archive.read("LICENSE")) > 30000
         schema = json.loads(archive.read("_conf_schema.json"))
         assert schema["delay_seconds"]["default"] == 120
