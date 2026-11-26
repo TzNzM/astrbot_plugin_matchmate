@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from . import __version__ as VERSION
+from .aliases import TEAM_ALIASES, normalize_team
 from .models import Fixture
 
 TOOL_NAMES = (
@@ -23,6 +24,87 @@ class CandidateSelection:
     @property
     def references(self) -> set[str]:
         return {f"{item.source}:{item.id}" for item in self.fixtures}
+
+
+def automatic_watch_query(text: str, custom=None) -> tuple[str, str, str] | None:
+    """Recognize a narrow, explicit request; uncertain text is left to the model."""
+    if declines_watch(text) or re.search(
+        r"上次|之前|当时|说过|答应过|为什么|怎么|例如|比如|示例|转发|[“”\"「」]", text
+    ):
+        return None
+    action = re.search(
+        r"陪(?:我|我们)?看|一起看|陪看|(?:帮我|给我|为我).{0,6}(?:跟踪|订阅|提醒)|"
+        r"(?:开启|开始|订阅|跟踪).{0,5}(?:观赛|看球|比赛)|(?:进球|红牌|点球).{0,8}(?:提醒|通知|告诉)我",
+        text,
+        re.I,
+    )
+    if not action or re.search(r"后天|周[一二三四五六日天末]|星期|下周|\d+天后", text):
+        return None
+    dates = re.findall(r"\d{4}-\d{2}-\d{2}|今天|今晚|明天|明晚|昨天", text)
+    if len(set(dates)) > 1:
+        return None
+    day = dates[0] if dates else "今天"
+    ages = re.findall(r"(?i)u[ -]?(\d{2})(?!\d)|(?<!\d)(17|19|20|21|23)(?:岁)?(?=比赛)", text)
+    age_values = {a or b for a, b in ages}
+    if "国少" in text:
+        age_values.add("17")
+    if len(age_values) > 1:
+        return None
+    age = "U" + next(iter(age_values)) if age_values else ""
+    teams = {}
+    for canonical, aliases in {**TEAM_ALIASES, **(custom or {})}.items():
+        for alias in [canonical, *aliases]:
+            pattern = re.escape(alias)
+            if alias.isascii():
+                pattern = r"(?<![a-z])" + pattern + r"(?![a-z])"
+            if re.search(pattern, text, re.I):
+                teams[canonical] = alias
+                break
+    if "国少" in text:
+        teams["china"] = "中国"
+    if len(teams) > 2 or (
+        len(teams) < 2 and re.search(r"对阵|对|迎战|\bvs\.?\b|[与和].{0,10}U\d", text, re.I)
+    ):
+        return None
+    if teams:
+        query = " ".join(
+            name + age if age and age.lower() not in normalize_team(name).lower() else name
+            for name in teams.values()
+        )
+    elif age:
+        residue = text[action.start() :].lower()
+        residue = re.sub(
+            r"u[ -]?\d{2}|(?<!\d)(?:17|19|20|21|23)(?:岁)?|\d{4}-\d{2}-\d{2}", "", residue
+        )
+        for fragment in sorted(
+            [
+                "陪我看",
+                "陪我们看",
+                "一起看",
+                "陪看",
+                "请",
+                "今天",
+                "今晚",
+                "明天",
+                "明晚",
+                "的",
+                "比赛",
+                "那场",
+                "这场",
+                "吧",
+                "吗",
+                "啊",
+            ],
+            key=len,
+            reverse=True,
+        ):
+            residue = residue.replace(fragment, "")
+        if re.sub(r"[\s，。！？,.!?]", "", residue):
+            return None
+        query = age
+    else:
+        return None
+    return query, day, "dqd" if "懂球帝" in text else "auto"
 
 
 def query_parts(text: str) -> tuple[str, str, str]:
@@ -105,6 +187,7 @@ def runtime_hint(visible: list[str], status: str) -> str:
         "找不到会自动查懂球帝并取得比赛ID。用户只说U17或17比赛时，可先查候选，"
         "有多个候选只问是哪两队，不要擅自选择，也不要让用户找数字ID。"
         "必须收到工具返回的成功结果才说已开启；不能只口头答应，不能让用户再逐条通知进球。"
+        "不要用future_task或半场/终场定时任务代替观赛订阅；重大事件轮询由看球插件自身负责。"
         "查状态用 football_watch_status，取消用 football_stop_watching。"
         "资料或普通比分讨论不代表同意开启。只需用原来的人设自然回复，技术ID无需展示给用户。\n"
     )

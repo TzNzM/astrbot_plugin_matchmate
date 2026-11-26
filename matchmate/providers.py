@@ -51,10 +51,12 @@ def event_kind(text: str, *, scoring: bool = False) -> str:
     if (
         scoring
         or (re.search(r"\bgoal\b", value) and "goal kick" not in value)
-        or re.search(r"破门|扳平|反超|点射.*领先", value)
+        or re.search(r"破门|扳平|反超|点射.*领先|(?:射|攻门|头球|推空门).*得手|首开纪录", value)
     ):
         return "goal"
-    if "penalty" in value or re.search(r"判.*点球|送点|点球.*判", value):
+    if "penalty" in value or re.search(
+        r"判.*点球|送点|造点|点球.*(?:判|扑|失|罚|偏)|罚.*点球", value
+    ):
         return "penalty"
     return ""
 
@@ -299,11 +301,138 @@ class Dongqiudi:
         # Do not compare response ETags/d/visit_total: they change without edits.
         return ReportParser().minute_paragraphs(str(article.get("body") or ""))
 
+    async def _match_header(self, fixture_id: str) -> dict:
+        """Prefer the endpoint used by today's website; retain the legacy route."""
+        try:
+            data = await self.client.get(
+                f"https://api.dongqiudi.com/data/detail/match/{fixture_id}?platform=iphone&version=862",
+                ttl=5,
+            )
+            sample = data.get("matchSample") or {}
+            if str(sample.get("match_id")) != fixture_id:
+                raise SourceError("Dongqiudi detail is missing the requested fixture")
+            return {
+                "match": {
+                    "team_A": {"name": sample.get("team_A_name"), "score": sample.get("fs_A")},
+                    "team_B": {"name": sample.get("team_B_name"), "score": sample.get("fs_B")},
+                    "start_play": sample.get("start_play"),
+                    "status": sample.get("status"),
+                    "minute": sample.get("minute"),
+                    "minute_extra": sample.get("minute_extra"),
+                    "period": sample.get("minute_period"),
+                }
+            }
+        except (SourceError, ValueError, KeyError, TypeError):
+            return await self.client.get(
+                f"https://api.dongqiudi.com/mobile/match/situation/{fixture_id}", ttl=5
+            )
+
+    @staticmethod
+    def overview_events(
+        data: dict, fixture: Fixture
+    ) -> tuple[list[Incident], list[tuple[int, str]], str]:
+        """The actual '比赛动态' lives in overview.gifCollection, not match.live."""
+        codes = {
+            "G": "goal",
+            "PG": "goal",
+            "OG": "goal",
+            "RC": "red_card",
+            "R": "red_card",
+            "YR": "red_card",
+            "Y2C": "red_card",
+            "PM": "penalty",
+            "P": "penalty",
+            "VAR": "var",
+        }
+        timeline = []
+        for clock, group in (data.get("events") or {}).items():
+            for side, key in (("home", "teamAEvents"), ("away", "teamBEvents")):
+                for index, item in enumerate(group.get(key) or []):
+                    code = str(item.get("code") or "")
+                    kind = codes.get(code) or event_kind(str(item.get("reason") or ""))
+                    if not kind:
+                        continue
+                    display_minute = str(group.get("minute") or clock)
+                    minute = match_minute(display_minute)
+                    if "+" not in display_minute:
+                        minute += int(item.get("minute_extra") or 0)
+                    player = str(item.get("person") or "球员待确认")
+                    label = {
+                        "goal": "进球",
+                        "red_card": "被红牌罚下",
+                        "penalty": "点球事件",
+                        "var": "VAR判罚",
+                    }[kind]
+                    if code == "PM":
+                        label = "点球未进"
+                    score = str(item.get("score") or "")
+                    timeline.append(
+                        Incident(
+                            id=f"timeline:{side}:{minute}:{code}:{item.get('person_id') or index}",
+                            source="dqd",
+                            kind=kind,
+                            minute=minute,
+                            side=side,
+                            player=player,
+                            score=score if kind == "goal" else "",
+                            text=f"{player}{label}"
+                            + (f"，比分{score}" if score else "")
+                            + (f"；{item['reason']}" if item.get("reason") else ""),
+                        )
+                    )
+        gifs, paragraphs = [], []
+        for item in data.get("gifCollection") or []:
+            if str(item.get("match_id")) != fixture.id or not str(item.get("id", "")).isdigit():
+                continue
+            minute = match_minute(str(item.get("time") or ""))
+            title = str(item.get("title") or "").strip()
+            if not minute or not title:
+                continue
+            article_id = str(item["id"])
+            paragraphs.append(
+                (
+                    minute,
+                    f"第{minute}分钟，{title}（https://m.dongqiudi.com/article/{article_id}.html）",
+                )
+            )
+            kind = event_kind(title)
+            nearby = [
+                event
+                for event in timeline
+                if abs(event.minute - minute) <= 1 and (not kind or event.kind == kind)
+            ]
+            if (
+                not kind
+                and item.get("score")
+                and any(event.kind == "goal" and event.score == item["score"] for event in nearby)
+            ):
+                kind = "goal"
+            if not kind:
+                continue
+            nearby = [event for event in nearby if event.kind == kind]
+            gifs.append(
+                Incident(
+                    id="gif:" + article_id,
+                    source="dqd",
+                    kind=kind,
+                    minute=minute,
+                    text=title[:1200],
+                    side=nearby[0].side if len(nearby) == 1 else "",
+                    score=str(item.get("score") or "") if kind == "goal" else "",
+                )
+            )
+        archive = data.get("archive") or {}
+        reference = str(archive.get("scheme") or "") if isinstance(archive, dict) else ""
+        match = re.search(r"(?:dongqiudi:///news/|/article/)(\d+)", reference)
+        return (
+            sorted(gifs + timeline, key=lambda event: event.minute),
+            paragraphs,
+            match[1] if match else "",
+        )
+
     async def snapshot(self, fixture_id: str, *, with_report: bool = True) -> Snapshot:
         validate_id(fixture_id)
-        payload = await self.client.get(
-            f"https://api.dongqiudi.com/mobile/match/situation/{fixture_id}", ttl=5
-        )
+        payload = await self._match_header(fixture_id)
         match = payload.get("match") or {}
         if not match.get("team_A") or not match.get("team_B"):
             raise SourceError("Dongqiudi fixture is missing participants")
@@ -324,20 +453,31 @@ class Dongqiudi:
         )
         if period == "HT":
             state = "halftime"
+        try:
+            overview = await self.client.get(
+                f"https://api.dongqiudi.com/data/overview/match/{fixture_id}", ttl=5
+            )
+        except SourceError:
+            overview = {}
+        incidents, dynamic_paragraphs, archive_id = self.overview_events(overview, fixture)
         article_id = str((match.get("live") or {}).get("match_article_id") or "")
         if article_id == "0":
             article_id = ""
+        article_id = archive_id or article_id
         paragraphs = []
         if article_id and with_report:
             try:
                 paragraphs = await self.report(article_id)
             except SourceError:
                 pass
-        incidents = []
         report_keys = set()
         for event_minute, paragraph in paragraphs:
             kind = event_kind(paragraph)
             if not kind:
+                continue
+            if any(
+                event.kind == kind and abs(event.minute - event_minute) <= 1 for event in incidents
+            ):
                 continue
             score_match = re.search(r"(?<!\d)(\d+)\s*[-比:]\s*(\d+)(?!\d)", paragraph)
             report_key = f"report:{event_minute}:{kind}:{score_match[0] if score_match else ''}"
@@ -357,7 +497,9 @@ class Dongqiudi:
                 )
             )
         # Even without an editorial report, cumulative red-card counts can change.
-        statistics = (payload.get("info") or {}).get("statistics") or {}
+        statistics = (
+            overview.get("statistics") or (payload.get("info") or {}).get("statistics") or {}
+        )
         red_stat = next(
             (item for item in statistics.get("list", []) if item.get("type") == "红牌"), {}
         )
@@ -384,7 +526,7 @@ class Dongqiudi:
             incidents=incidents,
             score=f"{teams[0].get('score') or teams[0].get('fs') or '0'}-{teams[1].get('score') or teams[1].get('fs') or '0'}",
             article_id=article_id,
-            report=paragraphs,
+            report=dynamic_paragraphs + paragraphs,
             fetched_at=time.time(),
             period={"1H": 1, "HT": 1, "2H": 2, "FT": 2, "ET1": 3, "ET2": 4}.get(period, 0),
         )
@@ -441,5 +583,17 @@ class Sources:
                 paragraphs = alternate.report
             except SourceError:
                 return []
+        article_ids = [event.id[4:] for event in events if event.id.startswith("gif:")]
+        exact = [
+            text
+            for _, text in paragraphs
+            if any(f"/article/{article_id}.html" in text for article_id in article_ids)
+        ]
+        if exact:
+            return exact[:8]
         target_minutes = {event.minute for event in events}
-        return [text for minute, text in paragraphs if minute in target_minutes][:8]
+        return [
+            text
+            for minute, text in paragraphs
+            if any(abs(minute - target) <= 1 for target in target_minutes)
+        ][:8]

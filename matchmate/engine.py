@@ -200,6 +200,7 @@ class WatchEngine:
         watch.last_period = max(watch.last_period, snapshot.period)
         watch.last_score, watch.last_source = snapshot.score, snapshot.fixture.source
         watch.failures = 0
+        watch.last_error = ""
         watch.next_poll = self._next_poll(snapshot, now)
         if snapshot.state == "finished" and not watch.finished_at:
             watch.finished_at = now
@@ -230,8 +231,9 @@ class WatchEngine:
                     raise SourceError("Upstream regressed to pre-match state")
                 if snapshot.period <= watch.last_period and snapshot.minute + 2 < watch.last_minute:
                     raise SourceError("Upstream returned an older match clock")
-            except (SourceError, ValueError, KeyError, TypeError):
+            except (SourceError, ValueError, KeyError, TypeError) as exc:
                 watch.failures += 1
+                watch.last_error = f"读取数据失败：{type(exc).__name__}: {exc}"[:240]
                 watch.next_poll = now + min(
                     300, self.poll_seconds * 2 ** min(watch.failures - 1, 3)
                 )
@@ -251,10 +253,23 @@ class WatchEngine:
             # A goal may disappear from the full event list while VAR is checking it.
             current_keys = {event.key for event in snapshot.incidents}
             for item in list(due):
+                # A scoreboard-derived incident is local: it is not expected to
+                # appear in the next provider response while the score is stable.
+                score_confirmed = False
+                if item.incident.source == "dqd" and item.incident.score:
+                    try:
+                        expected = tuple(map(int, item.incident.score.split("-")))
+                        actual = tuple(map(int, snapshot.score.split("-")))
+                        score_confirmed = len(expected) == len(actual) == 2 and all(
+                            a >= e for a, e in zip(actual, expected, strict=True)
+                        )
+                    except ValueError:
+                        pass
                 if (
                     item.incident.kind == "goal"
                     and item.incident.source == snapshot.fixture.source
                     and item.incident.key not in current_keys
+                    and not score_confirmed
                 ):
                     watch.pending.pop(item.incident.key, None)
                     due.remove(item)
@@ -279,9 +294,12 @@ class WatchEngine:
                     raise RuntimeError("Platform did not accept the message")
                 for item in batch:
                     watch.pending.pop(item.incident.key, None)
+                watch.last_delivery = self.now()
+                watch.last_error = ""
                 self.store.save(self.watches)
-            except Exception:
+            except Exception as exc:
                 logger.exception("MatchMate event delivery failed")
+                watch.last_error = f"生成或发送失败：{type(exc).__name__}"
                 for item in batch:
                     item.attempts += 1
                     if item.attempts >= 3:

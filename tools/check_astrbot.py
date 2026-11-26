@@ -55,13 +55,13 @@ async def check(module):
             unified_msg_origin="test:private:synthetic",
             get_sender_id=lambda: "synthetic-owner",
         )
-        answer = await plugin.watch_match(event, query="中国U17")
-        assert "已开启" in answer and len(plugin.engine.watches) == 1
         request = ProviderRequest(
             system_prompt="Original persona",
             func_tool=ToolSet([tool for tool in llm_tools.func_list if tool.name in schemas]),
         )
         await plugin.inform_runtime(event, request)
+        assert len(plugin.engine.watches) == 1  # Works without a model tool call.
+        assert "本轮看球插件已直接处理" in request.system_prompt
         assert request.system_prompt.startswith("Original persona")
         assert "中国U17" in request.system_prompt and "本轮实际可用工具" in request.system_prompt
         assert "4/4" in await plugin._diagnose(event)

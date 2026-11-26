@@ -132,3 +132,86 @@ async def test_dqd_without_report_still_has_red_cards():
     assert snapshot.article_id == ""
     assert snapshot.incidents[0].kind == "red_card"
     assert snapshot.incidents[0].side == "away"
+
+
+def test_current_dqd_overview_finds_gif_articles_and_archive_without_legacy_link():
+    from matchmate.models import Fixture
+
+    fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    data = {
+        "events": {
+            "3": {
+                "minute": "3",
+                "teamAEvents": [
+                    {"code": "G", "person": "球员甲", "person_id": "11", "score": "1-0"}
+                ],
+            },
+            "18": {
+                "minute": "18",
+                "teamAEvents": [{"code": "PM", "person": "球员乙", "person_id": "12"}],
+            },
+        },
+        "gifCollection": [
+            {
+                "id": 3001,
+                "match_id": 1001,
+                "time": "2",
+                "title": "球员甲轻松推空门得手，主队1-0领先",
+                "score": "1-0",
+            },
+            {
+                "id": 3002,
+                "match_id": 1001,
+                "time": "17",
+                "title": "造点，但点球被对手扑出，仍然1-0",
+                "score": "1-0",
+            },
+            {"id": 9999, "match_id": 9999, "time": "20", "title": "别场比赛破门"},
+        ],
+        "archive": {"scheme": "dongqiudi:///news/4001", "title": "赛后战报"},
+    }
+    events, paragraphs, article = Dongqiudi.overview_events(data, fixture)
+    assert article == "4001"
+    assert events[0].key == "dqd:gif:3001" and events[0].kind == "goal"
+    penalty = next(event for event in events if event.id == "gif:3002")
+    assert penalty.kind == "penalty" and penalty.side == "home"
+    assert penalty.score == ""  # A missed penalty is not another 1-0 goal.
+    assert len(paragraphs) == 2
+    assert "3002.html" in paragraphs[1][1]
+    assert all("9999" not in row[1] for row in paragraphs)
+
+
+async def test_current_dqd_endpoint_is_used_when_legacy_report_field_is_absent():
+    class Client:
+        async def get(self, url, **kwargs):
+            if "/data/detail/" in url:
+                return {
+                    "matchSample": {
+                        "match_id": "1001",
+                        "team_A_name": "主队",
+                        "team_B_name": "客队",
+                        "fs_A": "1",
+                        "fs_B": "0",
+                        "start_play": "2026-11-26 15:00:00",
+                        "minute": "5",
+                        "status": "Playing",
+                        "minute_period": "1H",
+                    }
+                }
+            assert "/data/overview/match/1001" in url
+            return {
+                "gifCollection": [
+                    {
+                        "id": 3001,
+                        "match_id": 1001,
+                        "time": "3",
+                        "title": "主队破门，1-0领先",
+                        "score": "1-0",
+                    }
+                ]
+            }
+
+    snapshot = await Dongqiudi(Client()).snapshot("1001")
+    assert snapshot.score == "1-0" and snapshot.article_id == ""
+    assert snapshot.incidents[0].id == "gif:3001"
+    assert snapshot.report and "3001.html" in snapshot.report[0][1]

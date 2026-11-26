@@ -242,3 +242,107 @@ async def test_second_half_clock_can_follow_long_first_half_stoppage(rig):
     assert watch.last_minute == 46
     assert watch.failures == 0
     assert watch.pending
+
+
+async def test_score_only_dqd_goal_survives_the_delivery_recheck(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = Fixture("8001", "dqd", "主队", "客队", 1000)
+    watch = await engine.start("chat1", "user1", sources.current.fixture)
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2100
+    await engine.tick()
+    assert watch.pending and not sent
+    clock[0] = 2220
+    await engine.tick()  # No editorial event appears; score is still 1-0.
+    assert len(sent) == 1
+    assert rendered[0][0].kind == "goal"
+    assert watch.last_delivery == 2220
+
+
+async def test_reversed_score_only_goal_is_not_delivered(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = Fixture("8001", "dqd", "主队", "客队", 1000)
+    await engine.start("chat1", "user1", sources.current.fixture)
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2100
+    await engine.tick()
+    sources.current.score = "0-0"
+    clock[0] = 2220
+    await engine.tick()
+    assert not sent
+    assert not rendered
+
+
+async def test_current_dqd_pipeline_delivers_once_when_gif_arrives_after_timeline(tmp_path):
+    from matchmate.providers import Sources
+
+    class Client:
+        minute, score, scored, gif = 1, "0-0", False, False
+
+        async def get(self, url, **kwargs):
+            if "/data/detail/" in url:
+                home, away = self.score.split("-")
+                return {
+                    "matchSample": {
+                        "match_id": "1001",
+                        "team_A_name": "主队",
+                        "team_B_name": "客队",
+                        "fs_A": home,
+                        "fs_B": away,
+                        "start_play": "1970-01-01 00:16:40",
+                        "minute": str(self.minute),
+                        "status": "Playing",
+                        "minute_period": "1H",
+                    }
+                }
+            assert "/data/overview/" in url
+            return {
+                "events": {
+                    "2": {
+                        "minute": "2",
+                        "teamAEvents": [
+                            {"code": "G", "person": "球员甲", "person_id": "11", "score": "1-0"}
+                        ],
+                    }
+                }
+                if self.scored
+                else {},
+                "gifCollection": [
+                    {
+                        "id": 3001,
+                        "match_id": 1001,
+                        "time": "2",
+                        "title": "球员甲推射破门，主队1-0领先",
+                        "score": "1-0",
+                    }
+                ]
+                if self.gif
+                else [],
+            }
+
+    client, clock, generated, sent = Client(), [2000.0], [], []
+
+    async def render(watch, events, evidence):
+        generated.append((events, evidence))
+        return "通知"
+
+    async def send(session, text):
+        sent.append(text)
+        return True
+
+    engine = WatchEngine(
+        Sources(client), StateStore(tmp_path / "state.json"), render, send, now=lambda: clock[0]
+    )
+    await engine.start("chat1", "owner", Fixture("1001", "dqd", "主队", "客队", 1000))
+    client.minute, client.score, client.scored = 3, "1-0", True
+    clock[0] = 2100
+    await engine.tick()
+    assert not sent
+    client.minute, client.gif = 4, True
+    clock[0] = 2160
+    await engine.tick()
+    assert len(sent) == len(generated) == 1
+    assert "3001.html" in generated[0][1][0]
+    clock[0] += 90
+    await engine.tick()
+    assert len(sent) == 1

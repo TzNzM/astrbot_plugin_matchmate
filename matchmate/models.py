@@ -109,6 +109,8 @@ class Watch:
     pending: dict[str, Pending] = field(default_factory=dict)
     next_poll: float = 0
     last_success: float = 0
+    last_error: str = ""
+    last_delivery: float = 0
     last_minute: int = 0
     last_score: str = ""
     last_source: str = ""

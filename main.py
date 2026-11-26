@@ -19,6 +19,7 @@ from .matchmate.chat import (
     TOOL_NAMES,
     VERSION,
     CandidateSelection,
+    automatic_watch_query,
     confirms_selection,
     declines_watch,
     query_parts,
@@ -33,7 +34,9 @@ from .matchmate.models import Fixture, Incident, Watch
 from .matchmate.providers import CHINA, Sources, validate_id
 from .matchmate.storage import StateStore
 
-HELP = """⚽ 看球搭子 MatchMate
+AI_REPLY_TIMEOUT = 45
+
+HELP = f"""⚽ 看球搭子 MatchMate {VERSION}
 /看球 搜索 曼联 今天
 /看球 搜索 阿森纳 切尔西 2026-11-28
 /看球 搜索 中国U17 今天 dqd
@@ -90,6 +93,7 @@ class MatchMatePlugin(Star):
             }
             self.engine.store.save(self.engine.watches)
         self.worker = asyncio.create_task(self.engine.run(), name="matchmate-polling")
+        self.engine.store.save(self.engine.watches)
         logger.info(
             "MatchMate %s initialized with %s saved subscriptions",
             VERSION,
@@ -304,7 +308,32 @@ class MatchMatePlugin(Star):
             else f"最近一轮模型请求实际提供了 {len(observed)} 个看球工具：{', '.join(observed) or '无'}。"
         )
         count = sum(watch.session == event.unified_msg_origin for watch in engine.watches.values())
-        return f"看球搭子 {VERSION} 已加载\n已启用注册工具：{len(registered)}/4\n{visibility}\n当前聊天后台观赛：{count}场。\n若模型看不到工具，请检查当前角色的工具选择和聊天模型的工具调用支持；也可直接用 /看球 开始 球队名 今天。"
+        worker = "运行中" if self.worker and not self.worker.done() else "未运行，请重载插件"
+        return f"看球搭子 {VERSION} 已加载\n已启用注册工具：{len(registered)}/4\n后台任务：{worker}\n{visibility}\n当前聊天后台观赛：{count}场。\n若模型看不到工具，请检查当前角色的工具选择和聊天模型的工具调用支持；也可直接用 /看球 开始 球队名 今天。"
+
+    async def _automatic_watch(self, event: AstrMessageEvent, selecting: bool) -> str:
+        request = automatic_watch_query(event.message_str, getattr(self.sources, "aliases", None))
+        if selecting:
+            saved = self._candidates[(event.unified_msg_origin, event.get_sender_id())]
+            query = selection_query(event.message_str)
+            choices = (
+                saved.fixtures
+                if confirms_selection(event.message_str)
+                else [
+                    item
+                    for item in saved.fixtures
+                    if matches_query(
+                        item.home, item.away, query, getattr(self.sources, "aliases", None)
+                    )
+                ]
+            )
+            if len(choices) == 1:
+                return await self._start(event, f"{choices[0].source}:{choices[0].id}")
+            return "尚未开启：当前确认仍对应多个候选，请询问具体两队。"
+        if request:
+            query, day, source = request
+            return await self._start_query(event, query, day, source)
+        return ""
 
     @filter.on_llm_request()
     async def inform_runtime(self, event: AstrMessageEvent, req: ProviderRequest):
@@ -324,6 +353,20 @@ class MatchMatePlugin(Star):
         if len(self._visible_tools) >= 60:
             self._visible_tools.pop(next(iter(self._visible_tools)))
         self._visible_tools[event.unified_msg_origin] = visible
+        result = ""
+        if "football_watch_match" in visible:
+            try:
+                result = await asyncio.wait_for(self._automatic_watch(event, selecting), timeout=40)
+            except (ValueError, SourceError, TimeoutError) as exc:
+                result = f"尚未开启后台观赛：{type(exc).__name__}: {exc}"
+            except Exception:
+                logger.exception("MatchMate automatic start failed")
+                result = "尚未开启后台观赛：处理失败，可用 /看球 诊断 检查。"
+        watches = [
+            watch
+            for watch in self.engine.watches.values()
+            if watch.session == event.unified_msg_origin
+        ]
         status = (
             "当前聊天没有已开启的后台观赛。"
             if not watches
@@ -334,6 +377,13 @@ class MatchMatePlugin(Star):
                 "用户此前已明确要求陪看，本条正在确认最近的候选；继续调用观赛工具，以实际开启为准。"
             )
         req.system_prompt = (req.system_prompt or "") + runtime_hint(visible, status)
+        if result:
+            req.system_prompt += (
+                "\n本轮看球插件已直接处理用户的明确请求，实际结果：\n"
+                + result
+                + "\n直接根据此结果用原来人设回复；成功时不必重复开启，多个候选先确认。"
+                "不得用future_task或半场/终场定时任务替代事件订阅。\n"
+            )
 
     def _status(self, event: AstrMessageEvent, *, for_model: bool = False) -> str:
         engine = self._check_session(event)
@@ -352,6 +402,9 @@ class MatchMatePlugin(Star):
                             "can_stop": watch.owner == event.get_sender_id(),
                             "minute": watch.last_minute,
                             "pending": len(watch.pending),
+                            "last_score": watch.last_score,
+                            "seconds_since_poll": int(time.time() - watch.last_success),
+                            "last_error": watch.last_error,
                         }
                         for watch in watches
                     ],
@@ -362,8 +415,10 @@ class MatchMatePlugin(Star):
         return "\n".join(
             f"{watch.fixture.title}\n"
             f"已读到{watch.last_minute}分钟，待处理{len(watch.pending)}条；"
+            f"比分：{watch.last_score}；距成功读取{max(0, int(time.time() - watch.last_success))}秒；"
             f"来源：{'ESPN' if watch.fixture.source == 'espn' else '懂球帝'}；"
             f"备用：{'已关联' if watch.dqd_id else '无'}；连续读取失败：{watch.failures}"
+            f"\n最近错误：{watch.last_error or '无'}"
             for watch in watches
         )
 
@@ -556,11 +611,14 @@ class MatchMatePlugin(Star):
                 {"match": watch.fixture.title, "events": facts, "dqd_report": evidence},
                 ensure_ascii=False,
             )
-            response = await self.context.llm_generate(
-                chat_provider_id=await self.context.get_current_chat_provider_id(watch.session),
-                prompt=prompt,
-                contexts=contexts,
-                system_prompt=system,
+            response = await asyncio.wait_for(
+                self.context.llm_generate(
+                    chat_provider_id=await self.context.get_current_chat_provider_id(watch.session),
+                    prompt=prompt,
+                    contexts=contexts,
+                    system_prompt=system,
+                ),
+                timeout=AI_REPLY_TIMEOUT,
             )
             text = str(response.completion_text or "").strip()
             if not text:

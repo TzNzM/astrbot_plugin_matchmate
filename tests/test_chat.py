@@ -1,5 +1,6 @@
 """Exercise the chat workflow with an AstrBot adapter stub, without an LLM."""
 
+import asyncio
 import importlib.util
 import logging
 import sys
@@ -13,6 +14,7 @@ import pytest
 
 from matchmate.chat import (
     TOOL_NAMES,
+    automatic_watch_query,
     confirms_selection,
     query_parts,
     relevant_message,
@@ -139,6 +141,8 @@ async def test_named_reply_to_ambiguous_watch_request_can_select_known_candidate
     )
     await plugin.inform_runtime(event("中国那场"), req)
     assert "正在确认最近的候选" in req.system_prompt
+    plugin._start.assert_awaited_once()
+    plugin._start.reset_mock()
     plugin.sources.search.return_value = [fixture()]
     answer = await plugin.watch_match(event("中国U17那场"), query="中国U17")
     assert "已开启" in answer
@@ -232,3 +236,72 @@ def test_command_date_source_and_natural_language_guards():
     assert not watch_intent("不用陪我看今晚的17比赛")
     assert confirms_selection("就这场")
     assert relevant_message("陪我看中国U17")
+
+
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("陪我看今晚中国U17比赛", "中国U17"),
+        ("今晚中国U17对斐济U17一起看", "中国U17 斐济U17"),
+        ("陪我看今晚的17比赛", "U17"),
+        ("陪我看今晚阿森纳比赛", "阿森纳"),
+    ],
+)
+def test_explicit_requests_can_be_resolved_without_model_tool_selection(text, query):
+    actual = automatic_watch_query(text)
+    assert actual is not None and actual[0] == query
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "中国U17进球了",
+        "不用陪我看中国U17",
+        "上次你说陪我看中国U17",
+        "比如陪我看中国U17",
+        "陪我看日本U17",
+        "陪我看中国U17对火星U17",
+        "陪我看下周中国U17",
+        "陪我看中国U17和中国U20",
+    ],
+)
+def test_uncertain_historical_or_unmatched_requests_do_not_autostart(text):
+    assert automatic_watch_query(text) is None
+
+
+async def test_explicit_request_starts_before_the_model_can_choose_a_wrong_scheduler(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    req = SimpleNamespace(
+        system_prompt="人设", func_tool=SimpleNamespace(names=lambda: list(TOOL_NAMES))
+    )
+    await plugin.inform_runtime(event("陪我看今晚中国U17比赛"), req)
+    plugin._start.assert_awaited_once()
+    assert "本轮看球插件已直接处理" in req.system_prompt
+    assert "后台观赛已开启" in req.system_prompt
+    assert "不得用future_task" in req.system_prompt
+
+
+async def test_autostart_respects_excluded_tools(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    req = SimpleNamespace(system_prompt="", func_tool=None)
+    await plugin.inform_runtime(event("陪我看今晚中国U17比赛"), req)
+    plugin._start.assert_not_awaited()
+
+
+async def test_stalled_model_falls_back_to_factual_notification(plugin, monkeypatch):
+    monkeypatch.setitem(plugin._render.__func__.__globals__, "AI_REPLY_TIMEOUT", 0.01)
+
+    async def stall(**kwargs):
+        await asyncio.Event().wait()
+
+    plugin.context = SimpleNamespace(
+        conversation_manager=SimpleNamespace(get_curr_conversation_id=AsyncMock(return_value=None)),
+        persona_manager=SimpleNamespace(
+            resolve_selected_persona=AsyncMock(return_value=(None, {"prompt": "人设"}, None, False))
+        ),
+        get_current_chat_provider_id=AsyncMock(return_value="test"),
+        llm_generate=stall,
+    )
+    incident = SimpleNamespace(kind="goal", minute=6, text="比分更新为1-0", source="dqd")
+    text = await plugin._render(SimpleNamespace(session="chat1", fixture=fixture()), [incident], [])
+    assert "1-0" in text

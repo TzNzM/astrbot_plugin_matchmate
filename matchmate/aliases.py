@@ -30,6 +30,7 @@ TEAM_ALIASES = {
     "toluca": ["托卢卡", "托卢卡体育"],
     "atlas": ["阿特拉斯", "瓜达拉哈拉阿特拉斯"],
     "china": ["中国", "中国队", "国足", "China PR"],
+    "fiji": ["斐济"],
     "morocco": ["摩洛哥"],
     "argentina": ["阿根廷"],
     "brazil": ["巴西"],
