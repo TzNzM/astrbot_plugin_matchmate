@@ -4,6 +4,7 @@ import pytest
 
 from matchmate.engine import WatchEngine
 from matchmate.models import Fixture, Incident, Snapshot
+from matchmate.providers import Sources
 from matchmate.storage import StateStore
 
 
@@ -472,3 +473,113 @@ async def test_primary_can_confirm_a_var_score_reversal(rig):
     await engine.tick()
     assert watch.last_score == "0-0" and watch.failures == 0
     assert any(p.incident.kind == "var" for p in watch.pending.values())
+
+
+async def test_missing_report_sends_facts_then_one_late_detail_update_after_restart(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    sources.evidence = Sources(None).evidence
+    watch = await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2130
+    await engine.tick()
+    assert len(sent) == 1 and next(iter(watch.pending.values())).report_only
+    clock[0] = 2190
+    await engine.tick()
+    assert len(rendered) == 1  # Rechecking data never calls the model.
+    restarted = WatchEngine(sources, engine.store, engine.render, engine.send, now=lambda: clock[0])
+    sources.current.incidents.append(
+        Incident("gif:3001", "dqd", "goal", 11, "横传后推射破门", score="1-0")
+    )
+    sources.current.report = [
+        (11, "第11分钟，横传后推射破门，1-0（https://m.dongqiudi.com/article/3001.html）")
+    ]
+    clock[0] = 2250
+    await restarted.tick()
+    assert len(sent) == 2 and rendered[-1][0].kind == "report_update"
+    assert not restarted.watches[watch.id].pending
+    clock[0] = 2400
+    await restarted.tick()
+    assert len(sent) == 2
+
+
+async def test_missing_report_rechecks_expire_without_repeat_fact_notifications(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    watch = await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2130
+    await engine.tick()
+    for moment in range(2190, 2491, 60):
+        clock[0] = moment
+        await engine.tick()
+    assert len(rendered) == len(sent) == 1 and not watch.pending
+    assert "补查已结束" in watch.last_report_status
+
+
+async def test_late_gif_enriches_pending_goal_without_postponing_its_due_time(rig):
+    engine, sources, clock, _, _ = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    watch = await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2100
+    await engine.tick()
+    original_due = next(iter(watch.pending.values())).due_at
+    snapshot = sources.current
+    snapshot.incidents.append(
+        Incident("gif:3001", "dqd", "goal", 11, "横传后推射破门", score="1-0")
+    )
+    engine._ingest(watch, snapshot, 2120)
+    assert len(watch.pending) == 1
+    pending = next(iter(watch.pending.values()))
+    assert pending.due_at == original_due and "横传" in pending.incident.text
+
+
+async def test_late_report_is_not_mixed_with_a_new_goal_notification(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    sources.evidence = Sources(None).evidence
+    await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2130
+    await engine.tick()
+    sources.current.incidents.extend(
+        [
+            Incident("gif:3001", "dqd", "goal", 11, "第一次进球详情", score="1-0"),
+            Incident(
+                "gif:3002", "dqd", "goal", 13, "第二次进球详情", score="2-0", occurred_at=2140
+            ),
+        ]
+    )
+    sources.current.score, sources.current.minute = "2-0", 15
+    sources.current.report = [
+        (11, "第11分钟，第一次进球详情（https://m.dongqiudi.com/article/3001.html）"),
+        (13, "第13分钟，第二次进球详情（https://m.dongqiudi.com/article/3002.html）"),
+    ]
+    clock[0] = 2260
+    await engine.tick()
+    await engine.tick()
+    assert len(sent) == 3
+    assert [event.kind for event in rendered[1]] == ["report_update"]
+    assert [event.kind for event in rendered[2]] == ["goal"]
+
+
+async def test_var_reversal_discards_a_waiting_goal_detail_update(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    watch = await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2130
+    await engine.tick()
+    sources.current.incidents, sources.current.score = [], "0-0"
+    clock[0] = 2190
+    await engine.tick()
+    assert not any(
+        item.report_only and item.incident.kind == "goal" for item in watch.pending.values()
+    )
+    assert len(sent) == len(rendered) == 1

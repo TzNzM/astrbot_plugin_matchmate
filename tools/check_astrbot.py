@@ -52,19 +52,27 @@ async def check(module):
     try:
         plugin.sources = plugin.engine.sources = SyntheticSources()
         event = SimpleNamespace(
-            message_str="陪我看今晚的中国U17比赛",
+            message_str="开",
             unified_msg_origin="test:private:synthetic",
             get_sender_id=lambda: "synthetic-owner",
         )
         request = ProviderRequest(
             system_prompt="Original persona",
             func_tool=ToolSet([tool for tool in llm_tools.func_list if tool.name in schemas]),
+            contexts=[{"role": "assistant", "content": "今晚中国U17对法国U17，要一起看吗？"}],
         )
         await plugin.inform_runtime(event, request)
-        assert len(plugin.engine.watches) == 1  # Works without a model tool call.
-        assert "本轮看球插件已直接处理" in request.system_prompt
+        assert not plugin.engine.watches  # The hook never decides intent.
+        assert "结合完整对话" in request.system_prompt
+        result = await plugin.watch_match(event, query="中国U17")
+        assert "后台观赛已开启" in result
+        assert len(plugin.engine.watches) == 1  # The model-selected tool performs it.
         assert request.system_prompt.startswith("Original persona")
-        assert "中国U17" in request.system_prompt and "本轮实际可用工具" in request.system_prompt
+        assert "本轮实际可用工具" in request.system_prompt
+        assert "中国U17" in request.contexts[0]["content"]
+        status_request = ProviderRequest(system_prompt="", func_tool=request.func_tool)
+        await plugin.inform_runtime(event, status_request)
+        assert "中国U17" in status_request.system_prompt
         assert "4/4" in await plugin._diagnose(event)
         plugin.engine.stop(event.unified_msg_origin, event.get_sender_id())
         print(
@@ -72,7 +80,7 @@ async def check(module):
                 {
                     "registration": "ok",
                     "lifecycle": "ok",
-                    "name_based_watch": "ok",
+                    "contextual_tool_watch": "ok",
                     "request_hook": "ok",
                     "tools": sorted(schemas),
                 }

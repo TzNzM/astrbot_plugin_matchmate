@@ -84,6 +84,7 @@ class Snapshot:
     fetched_at: float = 0
     period: int = 0
     halftime_score: str = ""
+    report_error: str = ""
 
 
 @dataclass
@@ -93,6 +94,8 @@ class Pending:
     attempts: int = 0
     retry_at: float = 0
     rendered_text: str = ""
+    report_only: bool = False
+    report_until: float = 0
 
 
 @dataclass
@@ -112,6 +115,7 @@ class Watch:
     next_poll: float = 0
     last_success: float = 0
     last_error: str = ""
+    last_report_status: str = "尚无待查事件"
     last_delivery: float = 0
     last_minute: int = 0
     last_score: str = ""

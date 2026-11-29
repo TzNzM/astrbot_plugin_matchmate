@@ -495,12 +495,14 @@ class Dongqiudi:
         )
         if period == "HT":
             state = "halftime"
+        report_errors = []
         try:
             overview = await self.client.get(
                 f"https://api.dongqiudi.com/data/overview/match/{fixture_id}", ttl=5
             )
-        except SourceError:
+        except SourceError as exc:
             overview = {}
+            report_errors.append(f"比赛动态读取失败：{exc}")
         incidents, dynamic_paragraphs, archive_id = self.overview_events(overview, fixture)
         article_id = str((match.get("live") or {}).get("match_article_id") or "")
         if article_id == "0":
@@ -510,8 +512,8 @@ class Dongqiudi:
         if article_id and with_report:
             try:
                 paragraphs = await self.report(article_id)
-            except SourceError:
-                pass
+            except SourceError as exc:
+                report_errors.append(f"整篇战报读取失败：{exc}")
         report_keys = set()
         for event_minute, paragraph in paragraphs:
             kind = event_kind(paragraph)
@@ -572,6 +574,7 @@ class Dongqiudi:
             fetched_at=time.time(),
             period={"1H": 1, "HT": 1, "2H": 2, "FT": 2, "ET1": 3, "ET2": 4}.get(period, 0),
             halftime_score=str(match.get("half_score") or ""),
+            report_error="；".join(report_errors)[:400],
         )
 
 
@@ -633,11 +636,13 @@ class Sources:
         """Return only nearby event paragraphs, never the report's final-score intro."""
         paragraphs = snapshot.report
         article_id = snapshot.article_id
+        incidents = snapshot.incidents
         if dqd_id and not paragraphs:
             try:
                 alternate = await self.dqd.snapshot(dqd_id)
                 paragraphs = alternate.report
                 article_id = alternate.article_id
+                incidents = alternate.incidents
             except SourceError:
                 pass
         phase = next((event for event in events if event.kind in {"halftime", "fulltime"}), None)
@@ -655,17 +660,29 @@ class Sources:
                     0, "本次未取得本场整篇战报链接；只总结已确认赛况，不声称网站没有战报。"
                 )
             return result
-        article_ids = [event.id[4:] for event in events if event.id.startswith("gif:")]
-        exact = [
-            text
-            for _, text in paragraphs
-            if any(f"/article/{article_id}.html" in text for article_id in article_ids)
-        ]
-        if exact:
-            return exact[:8]
-        target_minutes = {event.minute for event in events}
-        return [
-            text
-            for minute, text in paragraphs
-            if any(abs(minute - target) <= 1 for target in target_minutes)
-        ][:8]
+        result = []
+        for event in events:
+            # Scoreboard, timeline and editorial clocks often differ. A linked
+            # GIF for the same score is stronger evidence than a nearby minute.
+            article_ids = {
+                item.id[4:]
+                for item in [event, *incidents]
+                if item.id.startswith("gif:") and (item.key == event.key or event.same_moment(item))
+            }
+            exact = [
+                text
+                for _, text in paragraphs
+                if any(f"/article/{article_id}.html" in text for article_id in article_ids)
+            ]
+            if exact:
+                result.extend(exact)
+                continue
+            for minute, text in paragraphs:
+                if abs(minute - event.minute) > 2 or event_kind(text) != event.kind:
+                    continue
+                if event.kind == "goal" and event.score:
+                    scores = re.findall(r"(?<!\d)(\d+)\s*[-比:]\s*(\d+)(?!\d)", text)
+                    if not any(f"{home}-{away}" == event.score for home, away in scores):
+                        continue
+                result.append(text)
+        return list(dict.fromkeys(result))[:8]

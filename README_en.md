@@ -8,9 +8,10 @@ Watch an explicitly selected football match with your AstrBot companion. MatchMa
 
 - Explicit per-chat subscriptions; no automatic subscription to every match.
 - Start by team names and date without finding numeric IDs. The default search tries Dongqiudi then ESPN; ambiguous matches require clarification.
-- Explicit, recognizable watch requests are resolved by the plugin before the model replies, when the watch tool is permitted. Event tracking is not replaced with halftime/full-time scheduled tasks.
+- The chat model decides whether to start or stop a watch from the conversation, as with AstrBot's built-in future-task tool. Contextual consent needs no fixed phrase; the plugin validates parameters and ownership instead of checking the latest message for keywords. Event tracking does not need separate scheduled tasks.
 - Goals, red cards, penalties and VAR updates, with a mid-match baseline to skip old incidents.
 - Default 90-second polling and a target of 120 seconds **after the event**, not after discovery.
+- Match goal details by linked incidents and score, accommodating different source clocks without using an unrelated adjacent shot. If editorial details arrive late, send confirmed facts on time and recheck once a minute for up to five minutes. Deliver one detail update when found; data-only rechecks do not call an LLM. Set `report_followup_seconds=0` to disable this feature (default 300, maximum 600).
 - No model calls while polling. Optional AI reactions use the existing chat provider, persona and recent context. Plain-text mode makes no model calls at all.
 - Halftime polling pause, final queue draining, persistent state, cancellation and bounded delivery retries.
 - Configurable `primary_source` (`dqd` by default), unique cross-provider fixture mapping and two ESPN domain routes. No paid sports API or upstream API key is required.
@@ -40,7 +41,7 @@ Dates use Asia/Shanghai (UTC+8); explicit `YYYY-MM-DD` dates are supported. With
 
 Force Dongqiudi with `/matchmate start 中国U17 今天 dqd`. Advanced `espn:EVENT_ID` / `dqd:MATCH_ID` references and manual binding remain supported. Automatic cross-source binding requires compatible home/away team aliases and kickoff times. Extend `team_aliases` in plugin settings as `canonicalenglishname=Chinese alias|Other name` when needed.
 
-Relevant LLM requests receive a short runtime hint reflecting the actual exposed tools and active watches. A friendly agreement alone does not create a subscription: check status or use the direct start command. Diagnostics distinguish registered tools from tools actually provided to the latest related model request. Persona tool restrictions are respected, and no LLM call is needed for direct commands.
+LLM requests with football tools receive current watch state and recent candidates from the same user and chat. The model may use a short reply to accept an earlier proposal, resolve the match from context, and call the watch tool; no latest-message keyword gate or regex autostart is used. A successful tool result confirms the subscription. Diagnostics distinguish registered tools from tools actually exposed to the model. Persona tool restrictions are respected, and no LLM call is needed for direct commands.
 
 Reload the plugin after updating and verify the **running** version using diagnostics. Dongqiudi discovery uses `data/overview/match/{id}`: `gifCollection` provides same-match live article IDs and minutes, `events` provides coded incidents, and `archive.scheme` identifies a full report. The old `match.live.match_article_id` field is only a fallback; an empty field never proves that the website has no report. AI generation falls back to factual text after 45 seconds.
 

@@ -6,7 +6,8 @@ desc: >-
   主动指定观赛场次后，普通程序定时检查进球、红牌、点球与 VAR，
   按事件发生时间延迟 90～120 秒后调用当前会话模型与人设参与聊天；中场、终场自动搜索战报并主动提示。
   支持中场暂停、取消订阅、持久化去重与纯文字通知。
-version: 0.1.3
+  模型结合上文决定订阅，无需固定口令；文字动态迟到时后台补查并只补充一次。
+version: 0.1.4
 author: TzNzM
 repo: https://github.com/TzNzM/astrbot_plugin_matchmate
 astrbot_version: ">=4.29.0,<5"

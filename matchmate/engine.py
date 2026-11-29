@@ -31,6 +31,7 @@ class WatchEngine:
         halftime_seconds: int = 780,
         kinds: set[str] | None = None,
         phase_reports: bool = True,
+        report_followup_seconds: int = 300,
         now: Callable[[], float] = time.time,
     ):
         self.sources, self.store = sources, store
@@ -39,6 +40,7 @@ class WatchEngine:
         self.halftime_seconds = max(60, min(900, halftime_seconds))
         self.kinds = kinds if kinds is not None else {"goal", "red_card", "penalty", "var"}
         self.phase_reports = phase_reports
+        self.report_followup_seconds = max(0, min(600, report_followup_seconds))
         self.watches = store.load()
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -211,8 +213,19 @@ class WatchEngine:
                 )
             ):
                 continue
-            elif any(event.same_moment(known) for known in watch.known):
-                continue
+            else:
+                known = next((item for item in watch.known if event.same_moment(item)), None)
+                if known:
+                    pending = watch.pending.get(known.key)
+                    if pending and event.id.startswith("gif:") and not pending.rendered_text:
+                        pending.incident = replace(
+                            event,
+                            id=pending.incident.id,
+                            source=pending.incident.source,
+                            occurred_at=pending.incident.occurred_at,
+                            score=pending.incident.score or event.score,
+                        )
+                    continue
             watch.known.append(event)
             if event.kind not in self.kinds:
                 continue
@@ -293,7 +306,12 @@ class WatchEngine:
                 return
             now = self.now()
             for key, pending in list(watch.pending.items()):
-                if now - pending.due_at > 600:
+                if now - pending.due_at > 600 or (
+                    pending.report_only
+                    and (now >= pending.report_until or not self.report_followup_seconds)
+                ):
+                    if pending.report_only:
+                        watch.last_report_status = "补查已结束，仍未匹配对应文字动态，未补写细节"
                     watch.pending.pop(key, None)
             if now > watch.expires_at or (
                 watch.finished_at and now - watch.finished_at > 300 and not watch.pending
@@ -383,11 +401,55 @@ class WatchEngine:
             if not due:
                 return
             cached = next((item.rendered_text for item in due if item.rendered_text), "")
-            batch = [item for item in due if item.rendered_text == cached] if cached else due
+            batch = (
+                [item for item in due if item.rendered_text == cached]
+                if cached
+                else [item for item in due if item.report_only == due[0].report_only]
+            )
             try:
                 if not cached:
-                    events = [item.incident for item in batch]
-                    evidence = await self.sources.evidence(snapshot, events, watch.dqd_id)
+                    evidence = []
+                    for item in list(batch):
+                        details = await self.sources.evidence(
+                            snapshot, [item.incident], watch.dqd_id
+                        )
+                        if item.report_only and not details:
+                            watch.last_report_status = (
+                                snapshot.report_error or "对应文字动态仍未匹配，后台补查中"
+                            )
+                            item.retry_at = now + 60
+                            batch.remove(item)
+                            continue
+                        evidence.extend(details)
+                        if item.incident.kind in self.kinds:
+                            can_follow = self.report_followup_seconds and (
+                                watch.fixture.source == "dqd" or watch.dqd_id
+                            )
+                            watch.last_report_status = (
+                                "已取得对应事件文字动态"
+                                if details
+                                else snapshot.report_error
+                                or (
+                                    "已确认事件，尚未匹配对应文字动态，后台补查中"
+                                    if can_follow
+                                    else "已确认事件，本次未匹配对应文字动态"
+                                )
+                            )
+                            if not details and can_follow:
+                                item.report_until = now + self.report_followup_seconds
+                    if not batch:
+                        self.store.save(self.watches)
+                        return
+                    events = [
+                        replace(
+                            item.incident,
+                            kind="report_update",
+                            text=f"刚才{item.incident.minute}分钟事件的文字战报补充（同一事件）：{item.incident.text}",
+                        )
+                        if item.report_only
+                        else item.incident
+                        for item in batch
+                    ]
                     cached = await self.render(watch, events, evidence)
                     if not cached.strip():
                         raise ValueError("Renderer returned empty text")
@@ -399,7 +461,13 @@ class WatchEngine:
                 if not await self.send(watch.session, cached):
                     raise RuntimeError("Platform did not accept the message")
                 for item in batch:
-                    watch.pending.pop(item.incident.key, None)
+                    if not item.report_only and item.report_until > self.now():
+                        item.report_only = True
+                        item.rendered_text = ""
+                        item.retry_at = self.now() + 60
+                        item.attempts = 0
+                    else:
+                        watch.pending.pop(item.incident.key, None)
                 watch.last_delivery = self.now()
                 watch.last_error = ""
                 if (

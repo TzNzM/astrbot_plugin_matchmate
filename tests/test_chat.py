@@ -14,11 +14,7 @@ import pytest
 
 from matchmate.chat import (
     TOOL_NAMES,
-    automatic_watch_query,
-    confirms_selection,
     query_parts,
-    relevant_message,
-    watch_intent,
 )
 from matchmate.http import SourceError
 from matchmate.models import Fixture
@@ -103,64 +99,41 @@ async def test_multiple_candidates_never_start_a_guessed_match(plugin):
     plugin._start.assert_not_awaited()
 
 
-async def test_regular_discussion_and_explicit_optout_do_not_subscribe(plugin):
-    for text in ["中国U17今天踢得怎么样", "不用陪我看比赛", "别给我发进球提醒", "不要开启看球订阅"]:
-        await plugin.watch_match(event(text), query="中国U17")
-    plugin.sources.search.assert_not_awaited()
-    plugin._start.assert_not_awaited()
-
-
-async def test_confirmation_only_uses_recent_candidates_of_same_user_and_chat(plugin):
+@pytest.mark.parametrize("text", ["开", "订上吧", "就这么办", "行，明晚见", "你安排就行"])
+async def test_model_tool_call_accepts_contextual_consent_without_phrase_gate(plugin, text):
     plugin.sources.search.return_value = [fixture()]
-    await plugin.find_matches(event("陪我看今晚中国U17比赛"), "中国U17")
-    answer = await plugin.watch_match(event("就这场"), match_ref="dqd:123")
+    answer = await plugin.watch_match(event(text), query="中国U17", day="明天")
     assert "已开启" in answer
-    plugin._start.reset_mock()
-    for owner, session, ref in [
-        ("user2", "chat1", "dqd:123"),
-        ("user1", "chat2", "dqd:123"),
-        ("user1", "chat1", "dqd:999"),
-    ]:
-        await plugin.watch_match(event("就这场", owner=owner, session=session), match_ref=ref)
-    plugin._start.assert_not_awaited()
+    plugin._start.assert_awaited_once()
+    assert plugin._start.await_args.args[1] == "dqd:123"
+    assert plugin.sources.search.await_args.args[1] == plugin._day("明天")
 
 
-async def test_expired_candidates_are_not_confirmation(plugin):
+async def test_model_can_use_an_explicit_reference_from_earlier_context(plugin):
+    answer = await plugin.watch_match(event("开"), match_ref="dqd:123")
+    assert "已开启" in answer
+    plugin._start.assert_awaited_once()
+
+
+async def test_recent_candidate_context_is_scoped_to_user_chat_and_expiry(plugin):
     plugin.sources.search.return_value = [fixture()]
-    await plugin.find_matches(event("陪我看中国U17比赛"), "中国U17")
+    await plugin.find_matches(event("中国U17明天有比赛吗"), "中国U17", "明天")
+    assert plugin._recent_candidates(event("开"))
+    assert not plugin._recent_candidates(event("开", owner="user2"))
+    assert not plugin._recent_candidates(event("开", session="chat2"))
     plugin._candidates[("chat1", "user1")].created_at = time.monotonic() - 1801
-    await plugin.watch_match(event("就这场"), match_ref="dqd:123")
-    plugin._start.assert_not_awaited()
+    assert not plugin._recent_candidates(event("开"))
 
 
-async def test_named_reply_to_ambiguous_watch_request_can_select_known_candidate(plugin):
-    plugin.sources.search.return_value = [fixture(), fixture("124", "巴西U17", "英格兰U17")]
-    await plugin.watch_match(event("陪我看今晚的17比赛"), query="U17")
+async def test_hint_provides_candidates_without_treating_lookup_as_consent(plugin):
+    plugin.sources.search.return_value = [fixture()]
+    await plugin.find_matches(event("中国U17明天有比赛吗"), "中国U17", "明天")
     req = SimpleNamespace(
         system_prompt="人设", func_tool=SimpleNamespace(names=lambda: list(TOOL_NAMES))
     )
-    await plugin.inform_runtime(event("中国那场"), req)
-    assert "正在确认最近的候选" in req.system_prompt
-    plugin._start.assert_awaited_once()
-    plugin._start.reset_mock()
-    plugin.sources.search.return_value = [fixture()]
-    answer = await plugin.watch_match(event("中国U17那场"), query="中国U17")
-    assert "已开启" in answer
-    plugin._start.assert_awaited_once()
-
-
-async def test_plain_schedule_query_does_not_authorize_followup_subscription(plugin):
-    plugin.sources.search.return_value = [fixture()]
-    await plugin.find_matches(event("中国U17今天有比赛吗"), "中国U17")
-    await plugin.watch_match(event("好的"), match_ref="dqd:123")
-    plugin._start.assert_not_awaited()
-
-
-async def test_unrelated_reply_or_refusal_does_not_confirm_pending_watch(plugin):
-    plugin.sources.search.return_value = [fixture()]
-    await plugin.find_matches(event("陪我看中国U17比赛"), "中国U17")
-    for text in ("今天吃面", "不用陪我看中国U17"):
-        await plugin.watch_match(event(text), query="中国U17")
+    await plugin.inform_runtime(event("开"), req)
+    assert "dqd:123" in req.system_prompt and "不表示已同意订阅" in req.system_prompt
+    assert "结合完整对话" in req.system_prompt
     plugin._start.assert_not_awaited()
 
 
@@ -185,9 +158,8 @@ async def test_runtime_hint_reflects_actual_toolset_and_preserves_persona(plugin
 async def test_disabled_tools_are_not_silently_added_or_claimed_available(plugin):
     req = SimpleNamespace(system_prompt="人设", func_tool=None)
     await plugin.inform_runtime(event("你装好看球工具了吗"), req)
-    assert "未提供 football_watch_match" in req.system_prompt
+    assert req.system_prompt == "人设"
     assert req.func_tool is None
-    assert "不要声称已开启" in req.system_prompt
 
 
 async def test_unrelated_chat_does_not_get_a_football_hint(plugin):
@@ -249,63 +221,28 @@ async def test_default_auto_search_falls_back_to_espn(missing):
     assert (await sources.search("中国U17", date.today()))[0].source == "espn"
 
 
-def test_command_date_source_and_natural_language_guards():
+def test_explicit_command_date_and_source():
     assert query_parts("中国U17 明天 懂球帝") == ("中国U17", "明天", "dqd")
     assert query_parts("Arsenal Chelsea 今天") == ("Arsenal Chelsea", "今天", "auto")
-    assert watch_intent("陪我看今晚的17比赛")
-    assert not watch_intent("不用陪我看今晚的17比赛")
-    assert confirms_selection("就这场")
-    assert relevant_message("陪我看中国U17")
 
 
-@pytest.mark.parametrize(
-    ("text", "query"),
-    [
-        ("陪我看今晚中国U17比赛", "中国U17"),
-        ("今晚中国U17对斐济U17一起看", "中国U17 斐济U17"),
-        ("陪我看今晚的17比赛", "U17"),
-        ("陪我看今晚阿森纳比赛", "阿森纳"),
-    ],
-)
-def test_explicit_requests_can_be_resolved_without_model_tool_selection(text, query):
-    actual = automatic_watch_query(text)
-    assert actual is not None and actual[0] == query
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "中国U17进球了",
-        "不用陪我看中国U17",
-        "上次你说陪我看中国U17",
-        "比如陪我看中国U17",
-        "陪我看日本U17",
-        "陪我看中国U17对火星U17",
-        "陪我看下周中国U17",
-        "陪我看中国U17和中国U20",
-    ],
-)
-def test_uncertain_historical_or_unmatched_requests_do_not_autostart(text):
-    assert automatic_watch_query(text) is None
-
-
-async def test_explicit_request_starts_before_the_model_can_choose_a_wrong_scheduler(plugin):
-    plugin.sources.search.return_value = [fixture()]
+@pytest.mark.parametrize("text", ["陪我看今晚中国U17比赛", "开", "不用了", "今晚吃什么"])
+async def test_request_hook_only_supplies_context_and_never_subscribes(plugin, text):
     req = SimpleNamespace(
         system_prompt="人设", func_tool=SimpleNamespace(names=lambda: list(TOOL_NAMES))
     )
-    await plugin.inform_runtime(event("陪我看今晚中国U17比赛"), req)
-    plugin._start.assert_awaited_once()
-    assert "本轮看球插件已直接处理" in req.system_prompt
-    assert "后台观赛已开启" in req.system_prompt
-    assert "不得用future_task" in req.system_prompt
-
-
-async def test_autostart_respects_excluded_tools(plugin):
-    plugin.sources.search.return_value = [fixture()]
-    req = SimpleNamespace(system_prompt="", func_tool=None)
-    await plugin.inform_runtime(event("陪我看今晚中国U17比赛"), req)
+    await plugin.inform_runtime(event(text), req)
     plugin._start.assert_not_awaited()
+    plugin.sources.search.assert_not_awaited()
+    assert "没有固定口令" in req.system_prompt
+
+
+async def test_model_stop_call_keeps_session_and_owner_checks(plugin):
+    plugin.engine.stop = lambda session, owner, match: (
+        1 if (session, owner, match) == ("chat1", "user1", "all") else 0
+    )
+    answer = await plugin.stop_watching(event("那就到这儿吧"))
+    assert "已停止 1 场" in answer
 
 
 async def test_stalled_model_falls_back_to_factual_notification(plugin, monkeypatch):
@@ -355,3 +292,16 @@ async def test_phase_plain_text_labels_a_clip_as_related_dynamics(plugin):
     )
     assert "相关动态：https://m.dongqiudi.com/article/3001.html" in text
     assert "本场战报：" not in text
+
+
+async def test_plain_text_event_update_includes_new_details_and_link(plugin):
+    plugin.config["ai_reply"] = False
+    incident = SimpleNamespace(
+        kind="report_update", minute=71, text="刚才事件的战报补充", source="dqd"
+    )
+    text = await plugin._render(
+        SimpleNamespace(session="chat1", fixture=fixture()),
+        [incident],
+        ["第71分钟，横传后推空门建功，7-0（https://m.dongqiudi.com/article/3001.html）"],
+    )
+    assert "横传后推空门" in text and "3001.html" in text

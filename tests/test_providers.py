@@ -311,3 +311,60 @@ async def test_phase_evidence_finds_report_link_and_excludes_later_half_goals():
     evidence = await Sources(None).evidence(snapshot, [phase], "")
     assert "4001.html" in evidence[0]
     assert "上半场进球" in evidence and "下半场进球" not in evidence
+
+
+async def test_goal_evidence_uses_same_score_across_clocks_instead_of_adjacent_shot():
+    from matchmate.models import Fixture, Incident, Snapshot
+
+    goal = Incident("score:7-0", "dqd", "goal", 73, "比分更新为7-0", score="7-0")
+    clip = Incident("gif:6700318", "dqd", "goal", 71, "万项推空门建功", score="7-0")
+    snapshot = Snapshot(
+        Fixture("1001", "dqd", "主队", "客队", 1000),
+        "live",
+        74,
+        incidents=[clip],
+        report=[
+            (72, "第72分钟，小角度传中被挡出（https://m.dongqiudi.com/article/6700313.html）"),
+            (
+                71,
+                "第71分钟，横传门前，万项推空门建功，7-0（https://m.dongqiudi.com/article/6700318.html）",
+            ),
+        ],
+    )
+    evidence = await Sources(None).evidence(snapshot, [goal], "")
+    assert len(evidence) == 1 and "6700318.html" in evidence[0]
+    assert "被挡出" not in evidence[0]
+
+
+async def test_adjacent_unrelated_report_is_not_evidence_for_a_goal():
+    from matchmate.models import Fixture, Incident, Snapshot
+
+    snapshot = Snapshot(
+        Fixture("1001", "dqd", "主队", "客队", 1000),
+        "live",
+        20,
+        report=[(19, "第19分钟，射门被扑出"), (20, "第20分钟，点球未进，比分仍1-0")],
+    )
+    goal = Incident("g1", "dqd", "goal", 20, "比分1-0", score="1-0")
+    assert await Sources(None).evidence(snapshot, [goal], "") == []
+
+
+async def test_report_failure_is_visible_even_if_the_scoreboard_succeeds():
+    class Client:
+        async def get(self, url, **kwargs):
+            if "/data/detail/" in url:
+                return {
+                    "matchSample": {
+                        "match_id": "1001",
+                        "team_A_name": "主队",
+                        "team_B_name": "客队",
+                        "fs_A": "1",
+                        "fs_B": "0",
+                        "minute": "20",
+                        "status": "Playing",
+                    }
+                }
+            raise SourceError("Upstream HTTP 403")
+
+    snapshot = await Dongqiudi(Client()).snapshot("1001")
+    assert snapshot.score == "1-0" and "403" in snapshot.report_error
