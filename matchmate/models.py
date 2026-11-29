@@ -94,7 +94,7 @@ class Pending:
     attempts: int = 0
     retry_at: float = 0
     rendered_text: str = ""
-    report_only: bool = False
+    report_only: bool = False  # Legacy 0.1.4 flag: already-sent followups are discarded on load.
     report_until: float = 0
 
 

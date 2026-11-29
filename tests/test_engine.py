@@ -254,11 +254,11 @@ async def test_score_only_dqd_goal_survives_the_delivery_recheck(rig):
     clock[0] = 2100
     await engine.tick()
     assert watch.pending and not sent
-    clock[0] = 2220
-    await engine.tick()  # No editorial event appears; score is still 1-0.
+    clock[0] = 2280
+    await engine.tick()  # The report deadline expired; score is still 1-0.
     assert len(sent) == 1
     assert rendered[0][0].kind == "goal"
-    assert watch.last_delivery == 2220
+    assert watch.last_delivery == 2280
 
 
 async def test_reversed_score_only_goal_is_not_delivered(rig):
@@ -475,7 +475,7 @@ async def test_primary_can_confirm_a_var_score_reversal(rig):
     assert any(p.incident.kind == "var" for p in watch.pending.values())
 
 
-async def test_missing_report_sends_facts_then_one_late_detail_update_after_restart(rig):
+async def test_missing_report_waits_thirty_seconds_then_sends_once_after_restart(rig):
     engine, sources, clock, rendered, sent = rig
     sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
     sources.evidence = Sources(None).evidence
@@ -484,10 +484,13 @@ async def test_missing_report_sends_facts_then_one_late_detail_update_after_rest
     sources.current.score, sources.current.minute = "1-0", 12
     clock[0] = 2130
     await engine.tick()
-    assert len(sent) == 1 and next(iter(watch.pending.values())).report_only
-    clock[0] = 2190
+    assert not rendered and not sent
+    pending = next(iter(watch.pending.values()))
+    assert pending.retry_at == 2160 and pending.report_until == 2190
+    calls = sources.calls
+    clock[0] = 2159
     await engine.tick()
-    assert len(rendered) == 1  # Rechecking data never calls the model.
+    assert sources.calls == calls
     restarted = WatchEngine(sources, engine.store, engine.render, engine.send, now=lambda: clock[0])
     sources.current.incidents.append(
         Incident("gif:3001", "dqd", "goal", 11, "横传后推射破门", score="1-0")
@@ -495,28 +498,36 @@ async def test_missing_report_sends_facts_then_one_late_detail_update_after_rest
     sources.current.report = [
         (11, "第11分钟，横传后推射破门，1-0（https://m.dongqiudi.com/article/3001.html）")
     ]
-    clock[0] = 2250
+    clock[0] = 2160
     await restarted.tick()
-    assert len(sent) == 2 and rendered[-1][0].kind == "report_update"
+    assert len(sent) == len(rendered) == 1 and rendered[0][0].kind == "goal"
+    assert "横传" in rendered[0][0].text
     assert not restarted.watches[watch.id].pending
     clock[0] = 2400
     await restarted.tick()
-    assert len(sent) == 2
+    assert len(sent) == 1
 
 
-async def test_missing_report_rechecks_expire_without_repeat_fact_notifications(rig):
+async def test_missing_report_sends_only_once_at_three_minutes_from_the_event(rig):
     engine, sources, clock, rendered, sent = rig
     sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
     watch = await begin(rig)
     sources.current.incidents = [goal(source="dqd")]
     sources.current.score, sources.current.minute = "1-0", 12
-    clock[0] = 2130
-    await engine.tick()
-    for moment in range(2190, 2491, 60):
+    for moment in (2130, 2160, 2189):
         clock[0] = moment
         await engine.tick()
+        assert not rendered and not sent
+    clock[0] = 2190  # Event at 2010 + 180 seconds, not discovery + 180.
+    await engine.tick()
     assert len(rendered) == len(sent) == 1 and not watch.pending
-    assert "补查已结束" in watch.last_report_status
+    assert "最长等待" in watch.last_report_status
+    clock[0] = 2400
+    sources.current.incidents.append(
+        Incident("gif:3001", "dqd", "goal", 11, "迟到的文字", score="1-0")
+    )
+    await engine.tick()
+    assert len(sent) == 1
 
 
 async def test_late_gif_enriches_pending_goal_without_postponing_its_due_time(rig):
@@ -538,7 +549,7 @@ async def test_late_gif_enriches_pending_goal_without_postponing_its_due_time(ri
     assert pending.due_at == original_due and "横传" in pending.incident.text
 
 
-async def test_late_report_is_not_mixed_with_a_new_goal_notification(rig):
+async def test_one_event_waiting_for_details_does_not_block_another_ready_event(rig):
     engine, sources, clock, rendered, sent = rig
     sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
     sources.evidence = Sources(None).evidence
@@ -547,28 +558,34 @@ async def test_late_report_is_not_mixed_with_a_new_goal_notification(rig):
     sources.current.score, sources.current.minute = "1-0", 12
     clock[0] = 2130
     await engine.tick()
+    assert not sent
     sources.current.incidents.extend(
         [
             Incident("gif:3001", "dqd", "goal", 11, "第一次进球详情", score="1-0"),
-            Incident(
-                "gif:3002", "dqd", "goal", 13, "第二次进球详情", score="2-0", occurred_at=2140
-            ),
+            Incident("second", "dqd", "goal", 13, "第二次进球", score="2-0", occurred_at=2040),
         ]
     )
-    sources.current.score, sources.current.minute = "2-0", 15
+    sources.current.score, sources.current.minute = "2-0", 13
     sources.current.report = [
-        (11, "第11分钟，第一次进球详情（https://m.dongqiudi.com/article/3001.html）"),
-        (13, "第13分钟，第二次进球详情（https://m.dongqiudi.com/article/3002.html）"),
+        (11, "第11分钟，第一次进球详情（https://m.dongqiudi.com/article/3001.html）")
     ]
-    clock[0] = 2260
+    clock[0] = 2160
     await engine.tick()
+    assert len(sent) == 1 and len(rendered[0]) == 1
+    assert rendered[0][0].score == "1-0"
+    sources.current.incidents.append(
+        Incident("gif:3002", "dqd", "goal", 13, "第二次进球详情", score="2-0")
+    )
+    sources.current.report.append(
+        (13, "第13分钟，第二次进球详情（https://m.dongqiudi.com/article/3002.html）")
+    )
+    clock[0] = 2190
     await engine.tick()
-    assert len(sent) == 3
-    assert [event.kind for event in rendered[1]] == ["report_update"]
-    assert [event.kind for event in rendered[2]] == ["goal"]
+    assert len(sent) == 2 and rendered[1][0].score == "2-0"
+    assert all(event.kind == "goal" for batch in rendered for event in batch)
 
 
-async def test_var_reversal_discards_a_waiting_goal_detail_update(rig):
+async def test_var_reversal_discards_a_goal_while_waiting_for_details(rig):
     engine, sources, clock, rendered, sent = rig
     sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
     watch = await begin(rig)
@@ -576,10 +593,85 @@ async def test_var_reversal_discards_a_waiting_goal_detail_update(rig):
     sources.current.score, sources.current.minute = "1-0", 12
     clock[0] = 2130
     await engine.tick()
+    assert not sent
     sources.current.incidents, sources.current.score = [], "0-0"
+    clock[0] = 2160
+    await engine.tick()
+    assert not any(item.incident.kind == "goal" for item in watch.pending.values())
+    assert not sent and not rendered
+
+
+async def test_wait_limit_and_retry_interval_are_configurable(rig):
+    engine, sources, clock, rendered, sent = rig
+    engine.report_wait_seconds, engine.report_retry_seconds = 240, 45
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    watch = await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    for moment, expected_retry in ((2130, 2175), (2175, 2220), (2220, 2250)):
+        clock[0] = moment
+        await engine.tick()
+        assert not sent and not rendered
+        assert next(iter(watch.pending.values())).retry_at == expected_retry
+    clock[0] = 2250
+    await engine.tick()
+    assert len(sent) == 1
+
+
+async def test_zero_report_wait_sends_at_original_event_delay(rig):
+    engine, sources, clock, rendered, sent = rig
+    engine.report_wait_seconds = 0
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2130
+    await engine.tick()
+    assert len(sent) == len(rendered) == 1
+
+
+async def test_event_discovered_after_deadline_is_sent_without_restarting_wait(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    await begin(rig)
+    sources.current.incidents = [goal(source="dqd")]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2250
+    await engine.tick()
+    assert len(sent) == len(rendered) == 1
+
+
+async def test_estimated_event_time_survives_text_updates_without_extending_deadline(rig):
+    engine, sources, clock, rendered, sent = rig
+    sources.current.fixture = sources.fixture = Fixture("1001", "dqd", "主队", "客队", 1000)
+    watch = await begin(rig)
+    sources.current.incidents = [goal(source="dqd", occurred_at=None)]
+    sources.current.score, sources.current.minute = "1-0", 12
+    clock[0] = 2130
+    await engine.tick()
     clock[0] = 2190
     await engine.tick()
-    assert not any(
-        item.report_only and item.incident.kind == "goal" for item in watch.pending.values()
-    )
+    assert next(iter(watch.pending.values())).report_until == 2250
+    sources.current.incidents[0].text = "修订后的球员姓名"
+    clock[0] = 2220
+    await engine.tick()
+    assert next(iter(watch.pending.values())).report_until == 2250 and not sent
+    clock[0] = 2250
+    await engine.tick()
     assert len(sent) == len(rendered) == 1
+
+
+async def test_legacy_already_sent_followup_task_is_discarded_on_upgrade(rig):
+    from matchmate.models import Pending
+
+    engine, sources, clock, _, sent = rig
+    watch = await begin(rig)
+    watch.pending["espn:old"] = Pending(
+        goal(event_id="old"), 2130, report_only=True, report_until=2500
+    )
+    engine.store.save(engine.watches)
+    restarted = WatchEngine(sources, engine.store, engine.render, engine.send, now=lambda: clock[0])
+    assert not restarted.watches[watch.id].pending
+    clock[0] = 2300
+    await restarted.tick()
+    assert not sent

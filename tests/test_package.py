@@ -37,6 +37,9 @@ def test_installable_package_only_contains_runtime_files(tmp_path):
         schema = json.loads(archive.read("_conf_schema.json"))
         assert schema["primary_source"]["default"] == "dqd"
         assert schema["phase_reports"]["default"] is True
+        assert schema["report_wait_seconds"]["default"] == 180
+        assert schema["report_retry_seconds"]["default"] == 30
+        assert "report_followup_seconds" not in schema
         assert schema["delay_seconds"]["default"] == 120
         assert schema["poll_seconds"]["default"] == 90
     assert path.stat().st_size < 16 * 1024 * 1024

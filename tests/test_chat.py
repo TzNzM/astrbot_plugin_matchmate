@@ -294,11 +294,9 @@ async def test_phase_plain_text_labels_a_clip_as_related_dynamics(plugin):
     assert "本场战报：" not in text
 
 
-async def test_plain_text_event_update_includes_new_details_and_link(plugin):
+async def test_plain_text_event_includes_details_and_link(plugin):
     plugin.config["ai_reply"] = False
-    incident = SimpleNamespace(
-        kind="report_update", minute=71, text="刚才事件的战报补充", source="dqd"
-    )
+    incident = SimpleNamespace(kind="goal", minute=71, text="比分7-0", source="dqd")
     text = await plugin._render(
         SimpleNamespace(session="chat1", fixture=fixture()),
         [incident],
